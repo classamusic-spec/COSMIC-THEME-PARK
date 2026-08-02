@@ -1,0 +1,23 @@
+{
+  "name": "cosmic-theme-park",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Cosmic Theme Park — a construction & management simulation set on alien worlds.",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "typecheck": "tsc --noEmit",
+    "preview": "vite preview --port 4173",
+    "shot": "node tools/screenshot.mjs"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.49.1",
+    "@types/three": "^0.172.0",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.7"
+  },
+  "dependencies": {
+    "three": "^0.172.0"
+  }
+}
