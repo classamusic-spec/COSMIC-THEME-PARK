@@ -91,7 +91,18 @@ const GLOW = 'path-glowstone';
 const PLAS = 'path-plasteel';
 
 /** The starting crew, hired the moment the gates open. */
-const STARTING_CREW: readonly StaffRole[] = ['janitor', 'janitor', 'mechanic', 'entertainer'];
+/**
+ * A crew sized for the park we actually seed — 11 rides, 11 shops and a midway
+ * that fills with ~900 guests. Four hands left staffing at 21% and the coverage
+ * bar in the red before the player had done anything wrong, which reads as the
+ * park being broken rather than as a decision they get to make.
+ */
+const STARTING_CREW: readonly StaffRole[] = [
+  'janitor', 'janitor', 'janitor', 'janitor',
+  'mechanic', 'mechanic',
+  'entertainer', 'entertainer',
+  'security',
+];
 
 /**
  * Landmark tiles the whole layout is measured from. The promenade axis is
