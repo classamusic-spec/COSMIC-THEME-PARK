@@ -181,6 +181,11 @@ function dimVariant(src: THREE.Material, k: number): THREE.Material {
   if (typeof std.emissiveIntensity === 'number') std.emissiveIntensity *= k;
   const basic = clone as unknown as { color?: THREE.Color; isMeshBasicMaterial?: boolean };
   if (basic.isMeshBasicMaterial && basic.color) basic.color.multiplyScalar(k);
+  // The clone is invisible to `setEnvironment()`, so it would hold a reference
+  // to a PMREM target the sky may later dispose. These are all near-black
+  // emissive bases, so dropping the reflection costs nothing and cannot dangle.
+  const env = clone as unknown as { envMap?: THREE.Texture | null };
+  if ('envMap' in env) env.envMap = null;
   clone.name = `${src.name}.dim`;
   dimCache.set(key, clone);
   keepM(clone);
@@ -285,59 +290,120 @@ function buildRingGeometry(cx: number, cz: number, r0: number, r1: number): THRE
   return g;
 }
 
-// --- selection outline (inverted hull) -------------------------------------
+// --- selection halo + brackets ---------------------------------------------
 
-let outlineMat: THREE.ShaderMaterial | null = null;
+/**
+ * The "soft outline".
+ *
+ * An inverted-hull outline is the textbook answer and it is the wrong one here:
+ * the ride and prop geometry arrives pre-merged, and RideModels deliberately
+ * flips the winding of canopy under-shells (`inward()`), so extruding along the
+ * vertex normal pushes those faces *through* the model and the hull covers the
+ * very thing it is meant to trace.
+ *
+ * A depth-tested additive halo behind the entity has no such failure mode: the
+ * machine occludes the middle of the quad, so only the fringe survives — a soft
+ * glowing rim around the true silhouette, whatever the geometry does, for one
+ * draw call.
+ */
+let haloSelMat: THREE.MeshBasicMaterial | null = null;
+let haloSelGeo: THREE.BufferGeometry | null = null;
 
-function outlineMaterial(): THREE.ShaderMaterial {
-  if (outlineMat) return outlineMat;
-  outlineMat = new THREE.ShaderMaterial({
-    uniforms: {
-      uThickness: { value: 0.09 },
-      uColor: { value: new THREE.Color(0x4ff0c1) },
-      uTime: { value: 0 },
-    },
-    vertexShader: `
-      uniform float uThickness;
-      varying float vRim;
-      void main() {
-        vec3 n = normalize(normal);
-        vec3 p = position + n * uThickness;
-        vec4 mv = modelViewMatrix * vec4(p, 1.0);
-        vRim = 1.0 - abs(normalize(normalMatrix * n).z);
-        gl_Position = projectionMatrix * mv;
-      }
-    `,
-    fragmentShader: `
-      uniform vec3 uColor;
-      uniform float uTime;
-      varying float vRim;
-      void main() {
-        float pulse = 0.72 + 0.28 * sin(uTime * 3.4);
-        // Straight alpha, not additive: a hull seen edge-on stacks dozens of
-        // layers deep, and additive turns that into a solid blown-out blob.
-        gl_FragColor = vec4(uColor * (0.75 + vRim * 0.55), (0.55 + vRim * 0.35) * pulse);
-      }
-    `,
-    transparent: true,
-    depthWrite: false,
-    side: THREE.BackSide,
-    blending: THREE.NormalBlending,
-    toneMapped: true,
-  });
-  outlineMat.name = 'entity.outline';
-  return keepM(outlineMat);
+function selectionHalo(): { geo: THREE.BufferGeometry; mat: THREE.MeshBasicMaterial } {
+  if (!haloSelGeo) haloSelGeo = keepG(new THREE.PlaneGeometry(2, 2));
+  if (!haloSelMat) {
+    haloSelMat = keepM(
+      new THREE.MeshBasicMaterial({
+        map: getTexture('glow') ?? null,
+        color: new THREE.Color(0x4ff0c1),
+        transparent: true,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+        toneMapped: true,
+      }),
+    );
+    haloSelMat.name = 'entity.selectHalo';
+  }
+  return { geo: haloSelGeo, mat: haloSelMat };
 }
 
-// --- build ghost -----------------------------------------------------------
+/**
+ * Four floating corner brackets around the entity's envelope — the piece that
+ * makes the selection legible for a seven-year-old at a glance. Merged to one
+ * geometry, cached per envelope size.
+ */
+const bracketCache = new Map<string, THREE.BufferGeometry>();
 
-let ghostMat: THREE.ShaderMaterial | null = null;
+function bracketGeometry(w: number, d: number, h: number): THREE.BufferGeometry {
+  const key = `${w.toFixed(1)}x${d.toFixed(1)}x${h.toFixed(1)}`;
+  const cached = bracketCache.get(key);
+  if (cached) return cached;
+  const parts: THREE.BufferGeometry[] = [];
+  const hw = w * 0.5;
+  const hd = d * 0.5;
+  const arm = Math.max(0.6, Math.min(w, d) * 0.18);
+  const bar = Math.max(0.07, Math.min(w, d) * 0.02);
+  for (const sx of [-1, 1]) {
+    for (const sz of [-1, 1]) {
+      for (const sy of [0, 1]) {
+        const y = sy ? h : 0;
+        const yOff = sy ? -arm * 0.5 : arm * 0.5;
+        // Three bars meeting at the corner: two horizontal, one vertical.
+        const a = new THREE.BoxGeometry(arm, bar, bar);
+        a.translate(sx * (hw - arm * 0.5), y, sz * hd);
+        parts.push(a);
+        const b = new THREE.BoxGeometry(bar, bar, arm);
+        b.translate(sx * hw, y, sz * (hd - arm * 0.5));
+        parts.push(b);
+        const c = new THREE.BoxGeometry(bar, arm, bar);
+        c.translate(sx * hw, y + yOff, sz * hd);
+        parts.push(c);
+      }
+    }
+  }
+  const merged = mergeGeometries(parts, false);
+  for (const p of parts) p.dispose();
+  const out = merged ?? new THREE.BufferGeometry();
+  out.computeBoundingSphere();
+  bracketCache.set(key, out);
+  keepG(out);
+  return out;
+}
 
-function ghostMaterial(): THREE.ShaderMaterial {
-  if (ghostMat) return ghostMat;
-  ghostMat = new THREE.ShaderMaterial({
+let bracketMat: THREE.MeshBasicMaterial | null = null;
+
+function bracketMaterial(): THREE.MeshBasicMaterial {
+  if (!bracketMat) {
+    bracketMat = keepM(
+      new THREE.MeshBasicMaterial({
+        color: new THREE.Color(0x63f5cd),
+        transparent: true,
+        opacity: 0.7,
+        depthWrite: false,
+        blending: THREE.AdditiveBlending,
+        toneMapped: true,
+      }),
+    );
+    bracketMat.name = 'entity.selectBracket';
+  }
+  return bracketMat;
+}
+
+// --- holographic preview (build ghost + under-construction machine) --------
+
+/**
+ * A translucent scanline hologram.
+ *
+ * Deliberately *not* the shared `holo` material from `@/assets/Materials`: that
+ * one is authored for a single thin object like the projector's planet, and
+ * running a whole ride through it stacks a hundred additive layers into a solid
+ * white-green blob. Straight alpha over front faces only keeps the silhouette
+ * readable however much geometry is behind it.
+ */
+function makeHoloMaterial(name: string, hex: number): THREE.ShaderMaterial {
+  const m = new THREE.ShaderMaterial({
     uniforms: {
-      uColor: { value: new THREE.Color(0x4ff0c1) },
+      uColor: { value: new THREE.Color(hex) },
       uTime: { value: 0 },
     },
     vertexShader: `
@@ -361,8 +427,9 @@ function ghostMaterial(): THREE.ShaderMaterial {
       void main() {
         float fres = pow(1.0 - clamp(dot(normalize(vN), normalize(vV)), 0.0, 1.0), 2.2);
         float scan = 0.55 + 0.45 * sin(vY * 5.5 - uTime * 2.6);
-        float a = 0.22 + fres * 0.5 + scan * 0.08;
-        gl_FragColor = vec4(uColor * (0.34 + fres * 0.9 + scan * 0.18), a);
+        float sweep = smoothstep(0.86, 1.0, sin(vY * 0.9 - uTime * 1.1));
+        float a = 0.18 + fres * 0.42 + scan * 0.06 + sweep * 0.18;
+        gl_FragColor = vec4(uColor * (0.26 + fres * 0.8 + scan * 0.14 + sweep * 0.5), a);
       }
     `,
     transparent: true,
@@ -371,8 +438,22 @@ function ghostMaterial(): THREE.ShaderMaterial {
     blending: THREE.NormalBlending,
     toneMapped: true,
   });
-  ghostMat.name = 'entity.ghost';
-  return keepM(ghostMat);
+  m.name = name;
+  return keepM(m);
+}
+
+let ghostMat: THREE.ShaderMaterial | null = null;
+let constructionMat: THREE.ShaderMaterial | null = null;
+
+function ghostMaterial(): THREE.ShaderMaterial {
+  if (!ghostMat) ghostMat = makeHoloMaterial('entity.ghost', 0x4ff0c1);
+  return ghostMat;
+}
+
+/** Mint preview of the finished machine, shown inside its scaffold. */
+function constructionMaterial(): THREE.ShaderMaterial {
+  if (!constructionMat) constructionMat = makeHoloMaterial('entity.construction', 0x6ff2d0);
+  return constructionMat;
 }
 
 let padMat: THREE.ShaderMaterial | null = null;
@@ -404,12 +485,14 @@ function ghostPadMaterial(): THREE.ShaderMaterial {
       }
       void main() {
         vec2 g = vUvp * uTiles;
-        float grid = max(lineMask(g.x, 0.06), lineMask(g.y, 0.06)) * 0.5;
+        float grid = max(lineMask(g.x, 0.05), lineMask(g.y, 0.05));
         vec2 e = min(vUvp, 1.0 - vUvp);
-        float border = 1.0 - smoothstep(0.0, 0.035, min(e.x, e.y));
+        float border = 1.0 - smoothstep(0.0, 0.03, min(e.x, e.y));
         float sweep = 0.5 + 0.5 * sin((vUvp.x + vUvp.y) * 6.0 - uTime * 3.0);
-        float a = (grid * 0.5 + border * 0.9 + 0.10) * (0.65 + sweep * 0.35);
-        gl_FragColor = vec4(uColor * (1.0 + border * 1.5), a);
+        // Mostly a drawn grid, not a filled slab — the ground must stay visible
+        // so the player can judge what is underneath before committing.
+        float a = (grid * 0.22 + border * 0.7 + 0.035) * (0.6 + sweep * 0.4);
+        gl_FragColor = vec4(uColor * (0.7 + border * 1.4 + grid * 0.5), a);
       }
     `,
     transparent: true,
@@ -431,12 +514,12 @@ let haloMat: THREE.MeshBasicMaterial | null = null;
 let beaconGeo: THREE.BufferGeometry | null = null;
 
 function sparkResources(): { geo: THREE.BufferGeometry; mat: THREE.MeshBasicMaterial } {
-  if (!sparkGeo) sparkGeo = keepG(new THREE.PlaneGeometry(0.34, 0.34));
+  if (!sparkGeo) sparkGeo = keepG(new THREE.PlaneGeometry(0.7, 0.7));
   if (!sparkMat) {
     sparkMat = keepM(
       new THREE.MeshBasicMaterial({
         map: getTexture('spark') ?? getTexture('glow') ?? null,
-        color: new THREE.Color(0xffc36a),
+        color: new THREE.Color(0xffb257),
         transparent: true,
         depthWrite: false,
         blending: THREE.AdditiveBlending,
@@ -486,7 +569,7 @@ function scaffoldGeometry(w: number, d: number, h: number): THREE.BufferGeometry
   const parts: THREE.BufferGeometry[] = [];
   const hw = w * 0.5;
   const hd = d * 0.5;
-  const lifts = Math.max(2, Math.round(h / 2.0));
+  const lifts = Math.max(2, Math.min(5, Math.round(h / 3.4)));
   const tube = (
     ax: number, ay: number, az: number,
     bx: number, by: number, bz: number,
@@ -525,12 +608,13 @@ function scaffoldGeometry(w: number, d: number, h: number): THREE.BufferGeometry
       if ((c + l) & 1) tube(ax, yPrev, az, bx, y, bz, 0.038);
       else tube(bx, yPrev, bz, ax, y, az, 0.038);
     }
-    // Toe board.
+    // Toe board — every other lift only, or the cage reads as solid shelving.
+    if (l & 1) continue;
     for (let c = 0; c < 4; c++) {
       const [ax, az] = corners[c];
       const [bx, bz] = corners[(c + 1) & 3];
       const len = Math.hypot(bx - ax, bz - az);
-      const board = new THREE.BoxGeometry(len, 0.16, 0.05);
+      const board = new THREE.BoxGeometry(len, 0.13, 0.04);
       const ang = Math.atan2(bz - az, bx - ax);
       _e0.set(0, -ang, 0);
       _q0.setFromEuler(_e0);
@@ -594,12 +678,17 @@ interface EntityVisual {
   y: number;
   rotY: number;
   radius: number;
+  /** Rotated footprint in metres — what the scaffold and pad measure against. */
+  spanX: number;
+  spanZ: number;
   /** Centre of the culling sphere, in world space. */
   cy: number;
 
   /** Rides and shops only. */
   root?: THREE.Group;
   ride?: RideModel;
+  /** The ride's `InstancedMesh` movers, hidden at far LOD. */
+  movers?: THREE.InstancedMesh[];
 
   /** Scenery only. */
   group?: SceneryGroup;
@@ -673,7 +762,9 @@ export class EntityRenderSystem implements System {
   // --- selection ---
   private selectedId = -1;
   private selectRing: THREE.Mesh | null = null;
-  private selectOutline: THREE.Group | null = null;
+  private selectHalo: THREE.Mesh | null = null;
+  private selectBrackets: THREE.Mesh | null = null;
+  private selectBaseY = 0;
 
   // --- ghost ---
   private ghostRoot = new THREE.Group();
@@ -735,7 +826,7 @@ export class EntityRenderSystem implements System {
 
     let v: EntityVisual;
     if (def.category === 'ride') {
-      v = this.createRide(e, def, x, y, z, rotY);
+      v = this.createRide(e, def, x, y, z, rotY, fp);
     } else if (def.category === 'shop' || def.category === 'facility') {
       v = this.createShop(e, x, y, z, rotY, fp);
     } else if (def.category === 'scenery') {
@@ -751,6 +842,7 @@ export class EntityRenderSystem implements System {
   private createRide(
     e: PlacedEntity, def: CatalogItem,
     x: number, y: number, z: number, rotY: number,
+    fp: { w: number; h: number },
   ): EntityVisual {
     const model = buildRideModel(e.defId);
     const root = new THREE.Group();
@@ -760,15 +852,23 @@ export class EntityRenderSystem implements System {
     root.add(model.root);
     this.root.add(root);
     const height = isRide(def) ? def.envelopeHeight : 8;
+    const movers: THREE.InstancedMesh[] = [];
+    model.root.traverse((o) => {
+      const im = o as THREE.InstancedMesh;
+      if (im.isInstancedMesh) movers.push(im);
+    });
     return {
       id: e.id,
       defId: e.defId,
       family: 'ride',
       x, y, z, rotY,
-      radius: Math.max(model.radius, height * 0.6) + 2,
+      radius: Math.max(model.radius, height * 0.6, Math.max(fp.w, fp.h) * TILE_SIZE * 0.71) + 2,
+      spanX: fp.w * TILE_SIZE,
+      spanZ: fp.h * TILE_SIZE,
       cy: y + height * 0.5,
       root,
       ride: model,
+      movers,
       status: e.status,
       far: false,
     };
@@ -794,6 +894,8 @@ export class EntityRenderSystem implements System {
       family: 'shop',
       x, y, z, rotY,
       radius: Math.max(span * 0.75, height * 0.6) + 1.5,
+      spanX: fp.w * TILE_SIZE,
+      spanZ: fp.h * TILE_SIZE,
       cy: y + height * 0.5,
       root,
       status: e.status,
@@ -821,6 +923,8 @@ export class EntityRenderSystem implements System {
       x, y, z,
       rotY: rotY + jitterRot,
       radius: Math.max(Math.max(fp.w, fp.h) * TILE_SIZE * 0.6, height * 0.6) + 0.8,
+      spanX: fp.w * TILE_SIZE,
+      spanZ: fp.h * TILE_SIZE,
       cy: y + height * 0.5,
       group,
       scale,
@@ -988,9 +1092,9 @@ export class EntityRenderSystem implements System {
 
     if (status === 'construction') {
       v.fx = fx;
-      // Swap the whole machine to the holo material — the player sees exactly
-      // what is being built, ghosted, inside its own scaffold.
-      const holo = getMaterial('holo');
+      // Swap the whole machine to the hologram — the player sees exactly what
+      // is being built, ghosted, inside its own scaffold.
+      const holo = constructionMaterial();
       const swapped = new Map<THREE.Mesh, MeshSwap>();
       fx.swapped = swapped;
       root.traverse((o) => {
@@ -1000,10 +1104,13 @@ export class EntityRenderSystem implements System {
         mesh.material = holo;
         mesh.castShadow = false;
       });
-      const span = v.radius * 1.55;
-      const height = Math.max(3.5, (v.cy - v.y) * 2 * 0.85);
+      // Hug the footprint, not the envelope sphere — a scaffold standing two
+      // tiles clear of the building it is wrapping looks like a fence.
+      const sx = v.spanX + 1.2;
+      const sz = v.spanZ + 1.2;
+      const height = Math.max(3.5, (v.cy - v.y) * 2 * 0.78);
       const scaf = new THREE.Mesh(
-        scaffoldGeometry(span, span, height),
+        scaffoldGeometry(sx, sz, height),
         getMaterial('structuralMetal'),
       );
       scaf.position.set(v.x, v.y, v.z);
@@ -1014,10 +1121,11 @@ export class EntityRenderSystem implements System {
 
       // Four amber standards-top warning lamps, merged into one draw call.
       const bulbs: THREE.BufferGeometry[] = [];
-      const hw = span * 0.5;
-      for (const [sx, sz] of [[-1, -1], [1, -1], [1, 1], [-1, 1]] as const) {
+      const hw = sx * 0.5;
+      const hd = sz * 0.5;
+      for (const [qx, qz] of [[-1, -1], [1, -1], [1, 1], [-1, 1]] as const) {
         const b = new THREE.SphereGeometry(0.17, 8, 6);
-        b.translate(sx * hw, height + 0.12, sz * hw);
+        b.translate(qx * hw, height + 0.12, qz * hd);
         bulbs.push(b);
       }
       const merged = mergeGeometries(bulbs, false);
@@ -1056,7 +1164,7 @@ export class EntityRenderSystem implements System {
     if (status === 'broken') {
       v.fx = fx;
       const { geo: hg, mat: hm } = haloResources();
-      const beacon = new THREE.Mesh(beaconGeometry(), neonMaterial(0xffb020, 5));
+      const beacon = new THREE.Mesh(beaconGeometry(), neonMaterial(0xff9a1e, 3.4));
       const top = v.cy + (v.cy - v.y) * 0.55 + 0.6;
       beacon.position.set(v.x, top, v.z);
       this.fxRoot.add(beacon);
@@ -1068,7 +1176,7 @@ export class EntityRenderSystem implements System {
       fx.halo = halo;
 
       const { geo: sg, mat: sm } = sparkResources();
-      const sparks = new THREE.InstancedMesh(sg, sm, 18);
+      const sparks = new THREE.InstancedMesh(sg, sm, 24);
       sparks.frustumCulled = false;
       sparks.castShadow = false;
       sparks.receiveShadow = false;
@@ -1119,42 +1227,30 @@ export class EntityRenderSystem implements System {
     this.fxRoot.add(ring);
     this.selectRing = ring;
 
-    // Inverted-hull outline over the static silhouette. Movers are skipped —
-    // a hull that lags a spinning arm by a frame looks broken, not selected.
-    const group = new THREE.Group();
-    group.name = 'selection.outline';
-    const mat = outlineMaterial();
-    if (v.family === 'scenery') {
-      for (const part of getSceneryTemplate(v.defId)) {
-        if (part.material.transparent) continue;
-        const m = new THREE.Mesh(part.geometry, mat);
-        m.position.set(v.x, v.y, v.z);
-        m.rotation.y = v.rotY;
-        m.scale.setScalar(v.scale ?? 1);
-        m.renderOrder = 2;
-        group.add(m);
-      }
-    } else if (v.root) {
-      const src = v.root.children[0] ?? v.root;
-      for (const child of src.children) {
-        const mesh = child as THREE.Mesh;
-        if (!mesh.isMesh || (mesh as THREE.InstancedMesh).isInstancedMesh) continue;
-        const single = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
-        if (single && single.transparent) continue;
-        const m = new THREE.Mesh(mesh.geometry, mat);
-        m.position.copy(mesh.position);
-        m.quaternion.copy(mesh.quaternion);
-        m.scale.copy(mesh.scale);
-        m.renderOrder = 2;
-        group.add(m);
-      }
-      group.position.set(v.x, v.y, v.z);
-      group.rotation.y = v.rotY;
-    }
-    if (group.children.length) {
-      this.fxRoot.add(group);
-      this.selectOutline = group;
-    }
+    // Soft outline: a depth-tested additive halo the entity itself occludes,
+    // so only a glowing fringe survives around the true silhouette.
+    const envH = Math.max(1.6, (v.cy - v.y) * 2);
+    const { geo: hg, mat: hm } = selectionHalo();
+    const halo = new THREE.Mesh(hg, hm);
+    halo.position.set(v.x, v.y + envH * 0.5, v.z);
+    halo.scale.setScalar(Math.max(v.spanX, v.spanZ, envH) * 1.25);
+    halo.renderOrder = 1;
+    halo.frustumCulled = false;
+    this.fxRoot.add(halo);
+    this.selectHalo = halo;
+
+    const brackets = new THREE.Mesh(
+      bracketGeometry(v.spanX + 1.0, v.spanZ + 1.0, envH + 0.6),
+      bracketMaterial(),
+    );
+    brackets.name = 'selection.brackets';
+    brackets.position.set(v.x, v.y, v.z);
+    brackets.rotation.y = v.rotY;
+    brackets.renderOrder = 3;
+    brackets.frustumCulled = false;
+    this.fxRoot.add(brackets);
+    this.selectBrackets = brackets;
+    this.selectBaseY = v.y;
   }
 
   private clearSelection(): void {
@@ -1163,11 +1259,10 @@ export class EntityRenderSystem implements System {
       this.selectRing.geometry.dispose();
       this.selectRing = null;
     }
-    if (this.selectOutline) {
-      this.selectOutline.removeFromParent();
-      this.selectOutline.clear();
-      this.selectOutline = null;
-    }
+    this.selectHalo?.removeFromParent();
+    this.selectHalo = null;
+    this.selectBrackets?.removeFromParent();
+    this.selectBrackets = null;
     this.selectedId = -1;
   }
 
@@ -1312,7 +1407,7 @@ export class EntityRenderSystem implements System {
 
   // --- per-frame ----------------------------------------------------------
 
-  update(dt: number, ctx: GameContext): void {
+  update(_dt: number, ctx: GameContext): void {
     this.time = ctx.state.renderTime;
     const t = this.time;
     const cam = ctx.camera;
@@ -1323,6 +1418,8 @@ export class EntityRenderSystem implements System {
     const camX = cam.position.x;
     const camY = cam.position.y;
     const camZ = cam.position.z;
+
+    if (constructionMat) constructionMat.uniforms.uTime.value = t;
 
     // --- rides, shops, per-entity status FX -------------------------------
     for (const v of this.visuals.values()) {
@@ -1335,6 +1432,7 @@ export class EntityRenderSystem implements System {
       const dz = v.z - camZ;
       const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
       const far = v.far ? dist > LOD_FAR - LOD_HYST : dist > LOD_FAR;
+      const farChanged = far !== v.far;
       v.far = far;
 
       if (v.family === 'scenery') {
@@ -1342,6 +1440,13 @@ export class EntityRenderSystem implements System {
         continue;
       }
       if (!v.root) continue;
+
+      // Far LOD: the movers are a handful of pixels at this range and they are
+      // frozen anyway, so drop them entirely. On a big park this is ~30 draw
+      // calls back on the wide establishing shot.
+      if (farChanged && v.movers) {
+        for (const m of v.movers) m.visible = !far;
+      }
 
       _sphere.center.set(v.x, v.cy, v.z);
       _sphere.radius = v.radius;
@@ -1376,21 +1481,19 @@ export class EntityRenderSystem implements System {
 
     // --- selection ---------------------------------------------------------
     if (this.selectRing) selectionRingMaterial().uniforms.uTime.value = t;
-    if (this.selectOutline) {
-      const u = outlineMaterial().uniforms;
-      u.uTime.value = t;
-      // Keep the hull a constant apparent thickness as the camera pulls out.
-      const v = this.visuals.get(this.selectedId);
-      if (v) {
-        const d = Math.hypot(v.x - camX, v.cy - camY, v.z - camZ);
-        u.uThickness.value = clamp(0.045 + d * 0.0009, 0.045, 0.16);
-      }
+    if (this.selectHalo) {
+      this.selectHalo.quaternion.copy(cam.quaternion);
+      const breathe = 0.86 + 0.14 * Math.sin(t * 2.1);
+      selectionHalo().mat.opacity = 0.5 * breathe;
+    }
+    if (this.selectBrackets) {
+      // A slow rise-and-settle so the frame never sits completely dead.
+      this.selectBrackets.position.y = this.selectBaseY + 0.18 + Math.sin(t * 1.7) * 0.16;
+      bracketMaterial().opacity = 0.5 + 0.28 * Math.sin(t * 3.1);
     }
 
     // --- ghost -------------------------------------------------------------
     this.updateGhost();
-
-    void dt;
   }
 
   private updateStatusFX(v: EntityVisual, t: number, cam: THREE.PerspectiveCamera): void {
@@ -1415,18 +1518,23 @@ export class EntityRenderSystem implements System {
     if (fx.sparks) {
       fx.sparks.visible = true;
       const n = fx.sparks.count;
-      const base = Math.max(0.6, (v.cy - v.y) * 0.34);
+      // Three fault points spaced around the machine's skirt. Emitting from the
+      // centre buries the whole shower inside the ride's own base slab.
+      const rim = Math.max(v.spanX, v.spanZ) * 0.36;
       for (let i = 0; i < n; i++) {
-        const life = 0.55 + idNoise(v.id, 20 + i) * 0.5;
-        const ph = idNoise(v.id, 40 + i);
-        const k = ((t / life) + ph) % 1;
-        const ang = idNoise(v.id, 60 + i) * TAU;
-        const speed = 2.2 + idNoise(v.id, 80 + i) * 3.4;
-        const r = speed * k;
-        const y = base + speed * 1.35 * k - 7.4 * k * k;
+        const vent = i % 3;
+        const ventAng = (vent / 3) * TAU + 0.4;
+        const ox = Math.cos(ventAng) * rim;
+        const oz = Math.sin(ventAng) * rim;
+        const life = 0.42 + idNoise(v.id, 20 + i) * 0.42;
+        const k = ((t / life) + idNoise(v.id, 40 + i)) % 1;
+        const ang = ventAng + (idNoise(v.id, 60 + i) - 0.5) * 1.5;
+        const speed = 1.1 + idNoise(v.id, 80 + i) * 1.6;
+        const r = speed * k * 0.7;
+        const y = 0.9 + speed * 1.7 * k - 5.2 * k * k;
         const fade = (1 - k) * (1 - k);
-        const sc = 0.22 + fade * 0.5;
-        _v0.set(Math.cos(ang) * r * 0.42, Math.max(0.05, y), Math.sin(ang) * r * 0.42);
+        const sc = 0.35 + fade * 0.95;
+        _v0.set(ox + Math.cos(ang) * r, Math.max(0.08, y), oz + Math.sin(ang) * r);
         _s0.set(sc, sc, sc);
         _m0.compose(_v0, cam.quaternion, _s0);
         fx.sparks.setMatrixAt(i, _m0);
@@ -1512,15 +1620,19 @@ export class EntityRenderSystem implements System {
     ownedGeo.length = 0;
     ownedMat.length = 0;
     scaffoldCache.clear();
+    bracketCache.clear();
     dimCache.clear();
     ringMat = null;
-    outlineMat = null;
     ghostMat = null;
+    constructionMat = null;
     padMat = null;
     sparkGeo = null;
     sparkMat = null;
     haloGeo = null;
     haloMat = null;
+    haloSelGeo = null;
+    haloSelMat = null;
+    bracketMat = null;
     beaconGeo = null;
 
     // This system is the only consumer of the shared model caches, so the

@@ -1,12 +1,1643 @@
-import type { GameContext, System } from '@/core/system';
+/**
+ * Cosmic Theme Park — crowd renderer.
+ *
+ * Draws every guest in `state.guests` and every member of `state.staff` as a
+ * chunky little astronaut. The simulation owns the records; this file owns the
+ * pixels, and it never writes to a guest.
+ *
+ * Why it is built this way
+ * ------------------------
+ * A park with six hundred guests cannot afford a `Group` per character, so the
+ * whole crowd is a fixed set of `InstancedMesh` parts and the per-frame work is
+ * pure matrix maths:
+ *
+ *   near  (< 60 m)   body · helmet · visor · leg×2 · arm×2   — 5 draw calls
+ *   mid   (60–140 m) one merged, un-animated astronaut       — 1 draw call
+ *   far   (> 140 m)  one 84-triangle silhouette lathe        — 1 draw call
+ *
+ * plus one quad batch for thought bubbles and four tiny prop batches for staff
+ * tools, which stay hidden while there are no staff. Offscreen characters are
+ * frustum-culled before any matrix is written, and characters sitting inside a
+ * ride vehicle are skipped entirely (the ride owns them for the duration).
+ *
+ * Colour without a material per guest
+ * -----------------------------------
+ * `instanceColor` alone would give one tint per character, which is not enough:
+ * a readable astronaut needs a *suit* colour, an *accent* colour and neutral
+ * white boots/gloves/helmet, and the backpack LED needs to be emissive on its
+ * own schedule. So the geometry carries a four-channel mask —
+ *
+ *   `aMask.r` weight of the per-instance suit colour
+ *   `aMask.g` weight of the per-instance accent colour
+ *   `aMask.b` flat grey level (boots, gloves, helmet shell, visor at range)
+ *   `aMask.a` emissive amount; > 0.5 means "blink", < 0.5 means "steady"
+ *
+ * — and three instanced attributes (`aSuit`, `aAccent`, `aPhase`) feed it. One
+ * material, one program, an arbitrarily varied crowd, and the status LED blinks
+ * on the GPU with zero CPU cost.
+ *
+ * Animation
+ * ---------
+ * No skinning. Every part is positioned from a hip matrix each frame:
+ *
+ *  * The walk cycle is driven by *measured* speed (position delta, smoothed),
+ *    not by `guest.speed`, so it is right for a guest shuffling along in a
+ *    queue as well as one striding down the midway.
+ *  * The pelvis bobs twice per stride and each leg is stretched along its own
+ *    axis so the sole lands exactly on the ground — the classic "rigid legs
+ *    hover at mid-stride" tell never appears.
+ *  * Idle characters shift their weight, breathe and look around on their own
+ *    timer; queueing characters fidget faster and check the time on their wrist.
+ *
+ * Shadows are opted in by name: `LightingSystem` owns the shadow policy and
+ * force-sets `castShadow` on a 2 Hz traverse, and its `NEVER_CAST` list matches
+ * the `billboard.` and `bubble.` prefixes — which is exactly why the mid, far
+ * and bubble meshes carry those prefixes and the near parts do not.
+ */
+import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 
-/** TODO: full implementation. */
+import { getEnvironment, getMaterial } from '@/assets/Materials';
+import { hash2 } from '@/core/rng';
+import { state } from '@/core/store';
+import type { GameContext, System } from '@/core/system';
+import type { Guest, Staff, StaffRole } from '@/core/types';
+import { GUEST_SUIT_COLORS, GUEST_VISOR_COLORS, STAFF_COLORS } from '@/sim/Flavour';
+
+// ---------------------------------------------------------------------------
+// Proportions — authored in metres for a 1.7 m adult, scaled by `look.scale`
+//
+// Head-to-height is deliberately ~0.30: big friendly helmet, short chunky legs,
+// soft belly. A seven-year-old should read it as a person instantly.
+// ---------------------------------------------------------------------------
+
+const HIP_Y = 0.62;          // pelvis pivot; everything hangs off this
+const LEG_LEN = 0.62;        // hip -> sole at rest
+const HIP_X = 0.108;
+const SHOULDER_Y = 1.045;
+const SHOULDER_X = 0.208;
+const NECK_Y = 1.30;         // helmet pivot
+const HELMET_R = 0.255;
+
+/** Local offsets, relative to the hip matrix. */
+const SHOULDER_LOCAL_Y = SHOULDER_Y - HIP_Y;
+const NECK_LOCAL_Y = NECK_Y - HIP_Y;
+
+// ---------------------------------------------------------------------------
+// LOD + budget
+// ---------------------------------------------------------------------------
+
+const LOD_NEAR = 60;
+const LOD_MID = 140;
+/** Hysteresis so a character on a boundary does not strobe between tiers. */
+const LOD_HYST = 7;
+/**
+ * Characters within this many metres of the camera keep their thought bubble.
+ * Past roughly this range the text stops being readable and the panel is just
+ * a grey smear sitting on top of the park, which is the opposite of the point.
+ */
+const BUBBLE_RANGE = 54;
+const MAX_BUBBLES = 12;
+/** Near tier is the expensive one; anything past this is demoted to mid. */
+const NEAR_CAP = 420;
+const STAFF_CAP = 96;
+/** Sized for the `ultra` preset plus staff, so a quality change never truncates. */
+const CROWD_CAP = 1600;
+
+const TAU = Math.PI * 2;
+
+// ---------------------------------------------------------------------------
+// Scratch — the per-frame path allocates nothing
+// ---------------------------------------------------------------------------
+
+const _hip = new THREE.Matrix4();
+const _local = new THREE.Matrix4();
+const _out = new THREE.Matrix4();
+const _body = new THREE.Matrix4();
+const _head = new THREE.Matrix4();
+const _arm = new THREE.Matrix4();
+const _v = new THREE.Vector3();
+const _v2 = new THREE.Vector3();
+const _q = new THREE.Quaternion();
+const _e = new THREE.Euler();
+const _s = new THREE.Vector3();
+const _one = new THREE.Vector3(1, 1, 1);
+const _proj = new THREE.Matrix4();
+const _frustum = new THREE.Frustum();
+const _sphere = new THREE.Sphere();
+const _col = new THREE.Color();
+
+function clamp(v: number, a: number, b: number): number {
+  return v < a ? a : v > b ? b : v;
+}
+
+/** Shortest signed angular difference, a -> b. */
+function angleDelta(a: number, b: number): number {
+  let d = b - a;
+  while (d > Math.PI) d -= TAU;
+  while (d < -Math.PI) d += TAU;
+  return d;
+}
+
+// ---------------------------------------------------------------------------
+// Geometry authoring helpers
+// ---------------------------------------------------------------------------
+
+/** suit weight, accent weight, flat grey, emissive (>0.5 = blinking). */
+type Mask = readonly [number, number, number, number];
+
+const M_SUIT: Mask = [1, 0, 0, 0];
+const M_ACCENT: Mask = [0, 1, 0, 0];
+const M_WHITE: Mask = [0, 0, 0.92, 0];
+const M_GLOVE: Mask = [0, 0, 0.86, 0];
+const M_BOOT: Mask = [0, 0, 0.30, 0];
+const M_DARK: Mask = [0, 0, 0.13, 0];
+const M_PACK: Mask = [0, 0, 0.52, 0];
+const M_LED: Mask = [0, 0, 0.05, 0.86];
+const M_RIM: Mask = [0, 0, 0.24, 0.30];
+
+/**
+ * Stamp a mask onto a primitive and retile its UVs.
+ *
+ * The shared fabric/paint packs sit at `repeat = (1,1)`, so tiling density has
+ * to live in the consumer's UVs — a lathe's 0..1 wrap would stretch one weave
+ * cell across the whole torso. `uvScale` around 5–7 puts the thread pitch at a
+ * couple of millimetres at guest scale, which is what the normal map wants.
+ */
+function stamp(
+  geo: THREE.BufferGeometry,
+  mask: Mask | ((x: number, y: number, z: number) => Mask),
+  uvScale = 6,
+): THREE.BufferGeometry {
+  const pos = geo.attributes.position as THREE.BufferAttribute;
+  const n = pos.count;
+  const data = new Float32Array(n * 4);
+  if (typeof mask === 'function') {
+    for (let i = 0; i < n; i++) {
+      const m = mask(pos.getX(i), pos.getY(i), pos.getZ(i));
+      data[i * 4] = m[0];
+      data[i * 4 + 1] = m[1];
+      data[i * 4 + 2] = m[2];
+      data[i * 4 + 3] = m[3];
+    }
+  } else {
+    for (let i = 0; i < n; i++) {
+      data[i * 4] = mask[0];
+      data[i * 4 + 1] = mask[1];
+      data[i * 4 + 2] = mask[2];
+      data[i * 4 + 3] = mask[3];
+    }
+  }
+  geo.setAttribute('aMask', new THREE.BufferAttribute(data, 4));
+
+  const uv = geo.attributes.uv as THREE.BufferAttribute | undefined;
+  if (uv && uvScale !== 1) {
+    for (let i = 0; i < uv.count; i++) {
+      uv.setXY(i, uv.getX(i) * uvScale, uv.getY(i) * uvScale);
+    }
+    uv.needsUpdate = true;
+  } else if (!uv) {
+    geo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(n * 2), 2));
+  }
+  return geo;
+}
+
+/** Merge, dispose the parts, and fail loudly rather than returning null. */
+function weld(parts: THREE.BufferGeometry[], name: string): THREE.BufferGeometry {
+  const merged = mergeGeometries(parts, false);
+  for (const p of parts) p.dispose();
+  if (!merged) throw new Error(`[crowd] failed to merge ${name}`);
+  merged.name = name;
+  merged.computeBoundingSphere();
+  return merged;
+}
+
+function sphere(r: number, w: number, h: number): THREE.SphereGeometry {
+  return new THREE.SphereGeometry(r, w, h);
+}
+
+// ---------------------------------------------------------------------------
+// The astronaut
+// ---------------------------------------------------------------------------
+
+/**
+ * Torso: a lathe with a soft belly at the bottom third and a slight taper into
+ * the collar, plus backpack, belt, shoulder pads, chest console and status LED.
+ * Authored around the hip pivot, so the whole character hangs off one matrix.
+ */
+function buildBody(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+
+  // The underside is a dome, not a flat disc: the suit has to end above the hip
+  // joint with a rounded hem, or the legs read as sticks pushed into a barrel.
+  const profile = [
+    new THREE.Vector2(0.048, 0.598),
+    new THREE.Vector2(0.152, 0.612),
+    new THREE.Vector2(0.216, 0.658),
+    new THREE.Vector2(0.240, 0.760),
+    new THREE.Vector2(0.233, 0.900),
+    new THREE.Vector2(0.221, 1.020),
+    new THREE.Vector2(0.209, 1.095),
+    new THREE.Vector2(0.148, 1.160),
+    new THREE.Vector2(0.040, 1.192),
+  ];
+  parts.push(stamp(new THREE.LatheGeometry(profile, 13), M_SUIT, 5));
+
+  // Belt — a strong horizontal accent band right where the eye reads the waist.
+  // It has to hug the torso: a torus standing proud of the lathe reads as a
+  // hoop the character is holding, not as clothing.
+  const belt = new THREE.TorusGeometry(0.216, 0.019, 3, 14);
+  belt.rotateX(Math.PI / 2);
+  belt.translate(0, 0.712, 0);
+  parts.push(stamp(belt, M_ACCENT, 3));
+
+  // Shoulder pads. They sit *over* the arm pivot so the joint never shows a
+  // gap between a swinging limb and the torso it hangs from.
+  for (const sx of [-1, 1]) {
+    const pad = sphere(1, 7, 5);
+    pad.scale(0.098, 0.084, 0.098);
+    pad.translate(sx * SHOULDER_X, SHOULDER_Y + 0.012, 0);
+    parts.push(stamp(pad, M_ACCENT, 3));
+  }
+
+  // Collar ring under the helmet.
+  const collar = new THREE.CylinderGeometry(0.118, 0.142, 0.055, 11, 1, true);
+  collar.translate(0, 1.205, 0);
+  parts.push(stamp(collar, M_WHITE, 3));
+
+  // Life-support pack, rounded so it never reads as a glued-on box.
+  const pack = sphere(1, 8, 6);
+  pack.scale(0.163, 0.205, 0.104);
+  pack.translate(0, 0.935, -0.232);
+  parts.push(stamp(pack, M_PACK, 4));
+
+  // Pack trim + blinking status LED.
+  const trim = new THREE.TorusGeometry(0.108, 0.014, 3, 12);
+  trim.translate(0, 1.005, -0.318);
+  parts.push(stamp(trim, M_ACCENT, 2));
+  const led = sphere(0.026, 4, 3);
+  led.translate(0.072, 0.862, -0.318);
+  parts.push(stamp(led, M_LED, 1));
+
+  // Chest console: a dark panel with two steady indicator pips.
+  const panel = new THREE.BoxGeometry(0.135, 0.095, 0.035);
+  panel.translate(0, 1.005, 0.198);
+  parts.push(stamp(panel, M_DARK, 2));
+  for (const sx of [-1, 1]) {
+    const pip = sphere(0.016, 4, 3);
+    pip.translate(sx * 0.038, 1.005, 0.220);
+    parts.push(stamp(pip, [0, 0, 0.05, 0.34], 1));
+  }
+
+  const geo = weld(parts, 'crowd.body');
+  geo.translate(0, -HIP_Y, 0);
+  return geo;
+}
+
+/** One leg: tapered limb plus a rounded boot. Origin at the hip, extends -Y. */
+function buildLeg(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+  const limb = new THREE.CylinderGeometry(0.092, 0.072, 0.50, 7);
+  limb.translate(0, -0.25, 0);
+  parts.push(stamp(limb, M_SUIT, 4));
+
+  const boot = sphere(1, 7, 4);
+  boot.scale(0.098, 0.078, 0.135);
+  boot.translate(0, -0.542, 0.030);
+  parts.push(stamp(boot, M_BOOT, 3));
+
+  // Sole flash — a slim accent stripe so the feet read when they lift.
+  const sole = new THREE.BoxGeometry(0.176, 0.024, 0.245);
+  sole.translate(0, -0.606, 0.030);
+  parts.push(stamp(sole, M_ACCENT, 2));
+
+  return weld(parts, 'crowd.leg');
+}
+
+/** One arm: tapered sleeve plus a mitten glove. Origin at the shoulder, -Y. */
+function buildArm(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+  const limb = new THREE.CylinderGeometry(0.088, 0.068, 0.320, 6);
+  limb.translate(0, -0.165, 0);
+  parts.push(stamp(limb, M_SUIT, 4));
+
+  const cuff = new THREE.TorusGeometry(0.066, 0.015, 3, 8);
+  cuff.rotateX(Math.PI / 2);
+  cuff.translate(0, -0.322, 0);
+  parts.push(stamp(cuff, M_ACCENT, 2));
+
+  // Mitten, not a ping-pong ball: wider than it is deep, and tucked up against
+  // the cuff so there is no gap for the eye to read as a floating sphere.
+  const glove = sphere(1, 6, 4);
+  glove.scale(0.082, 0.076, 0.070);
+  glove.translate(0, -0.374, 0.008);
+  parts.push(stamp(glove, M_GLOVE, 3));
+
+  return weld(parts, 'crowd.arm');
+}
+
+/**
+ * Helmet: white shell with a suit-coloured cap, an emissive rim light around
+ * the visor aperture and a stubby antenna. Origin at the neck pivot.
+ */
+function buildHelmet(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+
+  // The cap split is horizontal, so it stays clean across every radial segment.
+  const shell = sphere(HELMET_R, 12, 8);
+  parts.push(
+    stamp(shell, (_x, y) => {
+      const t = clamp((y - 0.085) / 0.05, 0, 1);
+      return [t, 0, (1 - t) * 0.94, 0];
+    }, 4),
+  );
+
+  // Rim light around the visor aperture — the single strongest read at night.
+  const rim = new THREE.TorusGeometry(0.150, 0.018, 3, 18);
+  rim.scale(1.12, 0.86, 1);
+  rim.translate(0, 0.030, 0.198);
+  parts.push(stamp(rim, M_RIM, 2));
+
+  // Antenna.
+  const stalk = new THREE.CylinderGeometry(0.0075, 0.0055, 0.145, 4);
+  stalk.rotateZ(-0.22);
+  stalk.translate(0.150, 0.212, -0.055);
+  parts.push(stamp(stalk, M_DARK, 2));
+  const tip = sphere(0.024, 4, 3);
+  tip.translate(0.182, 0.278, -0.055);
+  parts.push(stamp(tip, [0, 0, 0.05, 0.42], 1));
+
+  const geo = weld(parts, 'crowd.helmet');
+  // Lift the dome off the neck pivot it rotates around, so a look-around turns
+  // the head rather than swinging it.
+  geo.translate(0, 0.12, 0.008);
+  return geo;
+}
+
+/**
+ * Visor aperture: a spherical window facing +Z, a hair proud of the shell.
+ *
+ * Kept narrow on purpose. A wide zone wraps past the temples and stops reading
+ * as a faceplate — it becomes a black band around the head, which is the single
+ * fastest way to make a friendly character look sinister.
+ */
+function buildVisor(): THREE.BufferGeometry {
+  const phiLen = 1.42;
+  const geo = new THREE.SphereGeometry(
+    HELMET_R + 0.007, 11, 6,
+    Math.PI / 2 - phiLen / 2, phiLen,
+    0.78, 0.80,
+  );
+  geo.translate(0, 0.12, 0.008);
+  stamp(geo, M_SUIT, 1);
+  geo.name = 'crowd.visor';
+  geo.computeBoundingSphere();
+  return geo;
+}
+
+/**
+ * Mid tier: the whole astronaut welded into one geometry at rest pose, with the
+ * visor faked as a dark patch so it still costs one draw call.
+ */
+function buildMid(): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+
+  const profile = [
+    new THREE.Vector2(0.05, 0.600),
+    new THREE.Vector2(0.220, 0.660),
+    new THREE.Vector2(0.238, 0.800),
+    new THREE.Vector2(0.216, 1.050),
+    new THREE.Vector2(0.120, 1.170),
+    new THREE.Vector2(0.040, 1.195),
+  ];
+  parts.push(stamp(new THREE.LatheGeometry(profile, 9), M_SUIT, 4));
+
+  const belt = new THREE.TorusGeometry(0.228, 0.028, 3, 10);
+  belt.rotateX(Math.PI / 2);
+  belt.translate(0, 0.665, 0);
+  parts.push(stamp(belt, M_ACCENT, 2));
+
+  const pack = sphere(1, 6, 4);
+  pack.scale(0.16, 0.20, 0.10);
+  pack.translate(0, 0.935, -0.232);
+  parts.push(stamp(pack, M_PACK, 3));
+
+  const helm = sphere(HELMET_R, 9, 6);
+  helm.translate(0, NECK_Y + 0.12, 0.008);
+  parts.push(
+    stamp(helm, (_x, y) => {
+      const t = clamp((y - NECK_Y - 0.085) / 0.05, 0, 1);
+      return [t, 0, (1 - t) * 0.94, 0];
+    }, 3),
+  );
+
+  const visor = new THREE.SphereGeometry(HELMET_R + 0.007, 8, 4, Math.PI / 2 - 0.71, 1.42, 0.78, 0.80);
+  visor.translate(0, NECK_Y + 0.12, 0.008);
+  parts.push(stamp(visor, [0, 0, 0.10, 0], 1));
+
+  for (const sx of [-1, 1]) {
+    const leg = new THREE.CylinderGeometry(0.09, 0.072, 0.50, 5);
+    leg.translate(sx * HIP_X, HIP_Y - 0.25, 0);
+    parts.push(stamp(leg, M_SUIT, 3));
+    const boot = sphere(1, 5, 3);
+    boot.scale(0.10, 0.078, 0.135);
+    boot.translate(sx * HIP_X, HIP_Y - 0.542, 0.03);
+    parts.push(stamp(boot, M_BOOT, 2));
+
+    const arm = new THREE.CylinderGeometry(0.074, 0.058, 0.36, 5);
+    arm.rotateZ(sx * -0.13);
+    arm.translate(sx * (SHOULDER_X + 0.022), SHOULDER_Y - 0.18, 0);
+    parts.push(stamp(arm, M_SUIT, 3));
+    const glove = sphere(1, 5, 3);
+    glove.scale(0.078, 0.086, 0.078);
+    glove.translate(sx * (SHOULDER_X + 0.046), SHOULDER_Y - 0.375, 0.006);
+    parts.push(stamp(glove, M_GLOVE, 2));
+  }
+
+  const geo = weld(parts, 'crowd.mid');
+  geo.translate(0, -HIP_Y, 0);
+  return geo;
+}
+
+/**
+ * Far tier: one lathe of the whole silhouette. At 140 m a 1.7 m guest is a
+ * handful of pixels, so all that has to survive is "coloured body, pale head".
+ */
+function buildFar(): THREE.BufferGeometry {
+  // Chunky, not tapered. A profile that narrows toward the feet reads as a
+  // traffic cone the moment it loses its limbs, which is exactly the distance
+  // this tier is for.
+  const profile = [
+    new THREE.Vector2(0.05, 0.0),
+    new THREE.Vector2(0.175, 0.09),
+    new THREE.Vector2(0.170, 0.52),
+    new THREE.Vector2(0.240, 0.78),
+    new THREE.Vector2(0.222, 1.08),
+    new THREE.Vector2(0.150, 1.22),
+    new THREE.Vector2(0.250, 1.42),
+    new THREE.Vector2(0.05, 1.665),
+  ];
+  const geo = new THREE.LatheGeometry(profile, 7);
+  stamp(geo, (_x, y) => {
+    const t = clamp((y - 1.20) / 0.06, 0, 1);
+    return [1 - t, 0, t * 0.88, 0];
+  }, 2);
+  geo.translate(0, -HIP_Y, 0);
+  geo.name = 'crowd.far';
+  geo.computeBoundingSphere();
+  return geo;
+}
+
+// ---------------------------------------------------------------------------
+// Staff role props
+// ---------------------------------------------------------------------------
+
+/** Held props are authored around the glove, pointing down the -Y hand axis. */
+function buildProp(role: StaffRole): THREE.BufferGeometry {
+  const parts: THREE.BufferGeometry[] = [];
+  switch (role) {
+    case 'janitor': {
+      // The glove sits ~0.65 m off the ground, so the shaft is sized to put the
+      // brush head *on* the regolith rather than through it.
+      const handle = new THREE.CylinderGeometry(0.018, 0.016, 0.78, 5);
+      handle.rotateX(0.30);
+      handle.translate(0, -0.10, 0.10);
+      parts.push(stamp(handle, M_WHITE, 3));
+      const head = new THREE.BoxGeometry(0.32, 0.07, 0.11);
+      head.rotateX(0.30);
+      head.translate(0, -0.47, 0.28);
+      parts.push(stamp(head, M_ACCENT, 2));
+      const bristles = new THREE.BoxGeometry(0.31, 0.10, 0.08);
+      bristles.rotateX(0.30);
+      bristles.translate(0, -0.53, 0.30);
+      parts.push(stamp(bristles, M_DARK, 2));
+      break;
+    }
+    case 'mechanic': {
+      const shaft = new THREE.CylinderGeometry(0.022, 0.020, 0.34, 5);
+      shaft.translate(0, -0.16, 0.02);
+      parts.push(stamp(shaft, M_WHITE, 3));
+      const jaw = new THREE.BoxGeometry(0.10, 0.09, 0.045);
+      jaw.translate(0, -0.345, 0.02);
+      parts.push(stamp(jaw, M_WHITE, 2));
+      const grip = new THREE.TorusGeometry(0.030, 0.012, 3, 8);
+      grip.rotateY(Math.PI / 2);
+      grip.translate(0, -0.055, 0.02);
+      parts.push(stamp(grip, M_ACCENT, 2));
+      break;
+    }
+    case 'entertainer': {
+      const wand = new THREE.CylinderGeometry(0.014, 0.012, 0.60, 5);
+      wand.rotateX(-0.25);
+      wand.translate(0, 0.16, -0.04);
+      parts.push(stamp(wand, M_WHITE, 3));
+      for (let i = 0; i < 3; i++) {
+        const a = (i / 3) * TAU;
+        const balloon = sphere(1, 6, 4);
+        balloon.scale(0.115, 0.135, 0.115);
+        balloon.translate(Math.cos(a) * 0.14, 0.56 + Math.sin(a) * 0.07, -0.12 + Math.sin(a) * 0.10);
+        parts.push(stamp(balloon, i === 1 ? M_ACCENT : [0, 0, 0.85, 0.18], 2));
+      }
+      break;
+    }
+    case 'security': {
+      // Worn, not held — a peaked cap that rides on the helmet.
+      const crown = new THREE.CylinderGeometry(0.235, 0.255, 0.10, 12, 1, true);
+      crown.translate(0, 0.215, 0.006);
+      parts.push(stamp(crown, M_ACCENT, 3));
+      const top = new THREE.CylinderGeometry(0.235, 0.235, 0.018, 12);
+      top.translate(0, 0.268, 0.006);
+      parts.push(stamp(top, M_ACCENT, 3));
+      const peak = new THREE.BoxGeometry(0.30, 0.022, 0.20);
+      peak.rotateX(-0.16);
+      peak.translate(0, 0.182, 0.235);
+      parts.push(stamp(peak, M_DARK, 2));
+      break;
+    }
+  }
+  return weld(parts, `crowd.prop.${role}`);
+}
+
+// ---------------------------------------------------------------------------
+// Materials
+// ---------------------------------------------------------------------------
+
+/** Shared render clock for the LED blink; driven from `update()`. */
+const uTime = { value: 0 };
+
+const VERT_HEAD = `
+attribute vec4 aMask;
+attribute vec3 aSuit;
+attribute vec3 aAccent;
+attribute float aPhase;
+varying vec4 vMask;
+varying vec3 vSuitC;
+varying vec3 vAccentC;
+varying float vPhase;
+`;
+
+const FRAG_HEAD = `
+uniform float uCrowdTime;
+varying vec4 vMask;
+varying vec3 vSuitC;
+varying vec3 vAccentC;
+varying float vPhase;
+`;
+
+/**
+ * Wire the mask/instance-colour model into a standard material.
+ *
+ * `aMask.b` is a flat grey *level*, not a weight, so a value of 0.05 gives a
+ * near-black visor and 0.92 a white boot without needing a fourth colour.
+ */
+function injectMask(m: THREE.MeshStandardMaterial, cacheKey: string): void {
+  m.onBeforeCompile = (shader) => {
+    shader.uniforms.uCrowdTime = uTime;
+    shader.vertexShader = VERT_HEAD + shader.vertexShader.replace(
+      '#include <begin_vertex>',
+      `#include <begin_vertex>
+  vMask = aMask;
+  vSuitC = aSuit;
+  vAccentC = aAccent;
+  vPhase = aPhase;`,
+    );
+    shader.fragmentShader = FRAG_HEAD + shader.fragmentShader
+      .replace(
+        '#include <color_fragment>',
+        `#include <color_fragment>
+  diffuseColor.rgb *= (vSuitC * vMask.r + vAccentC * vMask.g + vec3( vMask.b ));`,
+      )
+      .replace(
+        '#include <emissivemap_fragment>',
+        `#include <emissivemap_fragment>
+  if ( vMask.a > 0.001 ) {
+    float blink = 0.10 + 0.90 * step( 0.52, fract( uCrowdTime * 0.8 + vPhase ) );
+    float amt = vMask.a > 0.5 ? ( vMask.a - 0.5 ) * 2.0 * blink : vMask.a * 2.0;
+    totalEmissiveRadiance += vAccentC * amt * 2.6;
+  }`,
+      );
+  };
+  m.customProgramCacheKey = () => cacheKey;
+}
+
+function makeSuitMaterial(): THREE.MeshStandardMaterial {
+  const m = (getMaterial('guestSuit') as THREE.MeshStandardMaterial).clone();
+  m.name = 'crowd.suit';
+  m.roughness = 0.68;
+  m.envMapIntensity = 0.95;
+  injectMask(m, 'cosmic-crowd-suit');
+  return m;
+}
+
+function makeHelmetMaterial(): THREE.MeshStandardMaterial {
+  const m = (getMaterial('paintedMetal') as THREE.MeshStandardMaterial).clone();
+  m.name = 'crowd.helmet';
+  m.color = new THREE.Color(0xffffff);
+  m.roughness = 0.28;
+  m.metalness = 0.04;
+  m.envMapIntensity = 1.25;
+  injectMask(m, 'cosmic-crowd-helmet');
+  return m;
+}
+
+/**
+ * Visor. `guestVisor` is metalness 1 with iridescence, so `diffuseColor` *is*
+ * the specular F0 — tinting it tints the reflection, which is exactly how a
+ * coated faceplate behaves. The base colour goes white so the per-instance
+ * tint owns the whole value; the palette hexes alone would land F0 near 0.03
+ * and every visor would photograph as a black hole.
+ */
+function makeVisorMaterial(): THREE.MeshPhysicalMaterial {
+  const m = (getMaterial('guestVisor') as THREE.MeshPhysicalMaterial).clone();
+  m.name = 'crowd.visorFace';
+  m.color = new THREE.Color(0xffffff);
+  m.roughness = 0.075;
+  // Not a pure mirror. At metalness 1 the faceplate has no diffuse term at all,
+  // so it can only show what the sky PMREM happens to hold in the reflected
+  // direction — and looking down a midway that is the unlit lower hemisphere,
+  // which photographs as a hole cut in the character's head. Leaving a third of
+  // the response diffuse keeps the tint lit by the key light at every angle.
+  m.metalness = 0.66;
+  m.envMapIntensity = 1.8;
+  m.onBeforeCompile = (shader) => {
+    shader.vertexShader = `
+attribute vec3 aSuit;
+varying vec3 vTintC;
+` + shader.vertexShader.replace(
+      '#include <begin_vertex>',
+      '#include <begin_vertex>\n  vTintC = aSuit;',
+    );
+    // The grazing-angle lift is what stops a faceplate photographing as a hole
+    // punched in the head: a real coated visor throws a bright edge wherever it
+    // turns away from the eye, and that edge is the whole read at guest scale.
+    shader.fragmentShader = `
+varying vec3 vTintC;
+` + shader.fragmentShader
+      .replace(
+        '#include <color_fragment>',
+        '#include <color_fragment>\n  diffuseColor.rgb *= vTintC;',
+      )
+      .replace(
+        '#include <emissivemap_fragment>',
+        `#include <emissivemap_fragment>
+  {
+    float fres = pow( 1.0 - abs( dot( normalize( vNormal ), normalize( vViewPosition ) ) ), 2.4 );
+    totalEmissiveRadiance += vTintC * fres * 1.35;
+  }`,
+      );
+  };
+  m.customProgramCacheKey = () => 'cosmic-crowd-visor';
+  return m;
+}
+
+// ---------------------------------------------------------------------------
+// Instanced part wrapper
+// ---------------------------------------------------------------------------
+
+/**
+ * One `InstancedMesh` plus the three per-instance colour attributes.
+ *
+ * Colours only change when a slot changes occupant, so the attribute buffers
+ * are re-uploaded on churn rather than every frame.
+ */
+class Part {
+  readonly mesh: THREE.InstancedMesh;
+  private readonly suit: THREE.InstancedBufferAttribute;
+  private readonly accent: THREE.InstancedBufferAttribute;
+  private readonly phase: THREE.InstancedBufferAttribute;
+  private readonly owner: Int32Array;
+  private n = 0;
+  private dirty = false;
+
+  constructor(
+    geo: THREE.BufferGeometry,
+    mat: THREE.Material,
+    capacity: number,
+    name: string,
+    /** The visor reads its tint from the faceplate colour, not the suit. */
+    private readonly tint: 'suit' | 'visor' = 'suit',
+  ) {
+    this.mesh = new THREE.InstancedMesh(geo, mat, capacity);
+    this.mesh.name = name;
+    this.mesh.frustumCulled = false;         // we cull per character ourselves
+    this.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    this.mesh.count = 0;
+    this.mesh.receiveShadow = true;
+    this.suit = new THREE.InstancedBufferAttribute(new Float32Array(capacity * 3), 3);
+    this.accent = new THREE.InstancedBufferAttribute(new Float32Array(capacity * 3), 3);
+    this.phase = new THREE.InstancedBufferAttribute(new Float32Array(capacity), 1);
+    geo.setAttribute('aSuit', this.suit);
+    geo.setAttribute('aAccent', this.accent);
+    geo.setAttribute('aPhase', this.phase);
+    this.owner = new Int32Array(capacity).fill(-1);
+  }
+
+  get capacity(): number {
+    return this.owner.length;
+  }
+
+  begin(): void {
+    this.n = 0;
+  }
+
+  /** Returns false when the tier is full, so the caller can demote. */
+  add(m: THREE.Matrix4, a: Actor): boolean {
+    const i = this.n;
+    if (i >= this.owner.length) return false;
+    this.mesh.setMatrixAt(i, m);
+    if (this.owner[i] !== a.key) {
+      this.owner[i] = a.key;
+      if (this.tint === 'visor') this.suit.setXYZ(i, a.visR, a.visG, a.visB);
+      else this.suit.setXYZ(i, a.suitR, a.suitG, a.suitB);
+      this.accent.setXYZ(i, a.accR, a.accG, a.accB);
+      this.phase.setX(i, a.seed);
+      this.dirty = true;
+    }
+    this.n = i + 1;
+    return true;
+  }
+
+  end(): void {
+    this.mesh.count = this.n;
+    this.mesh.visible = this.n > 0;
+    if (this.n > 0) this.mesh.instanceMatrix.needsUpdate = true;
+    if (this.dirty) {
+      this.suit.needsUpdate = true;
+      this.accent.needsUpdate = true;
+      this.phase.needsUpdate = true;
+      this.dirty = false;
+    }
+  }
+
+  dispose(): void {
+    this.mesh.geometry.dispose();
+    this.mesh.dispose();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Per-character render state
+// ---------------------------------------------------------------------------
+
+interface Actor {
+  /** Guests use their id; staff are offset so the two never collide. */
+  key: number;
+  seed: number;
+  scale: number;
+  suitR: number; suitG: number; suitB: number;
+  accR: number; accG: number; accB: number;
+  visR: number; visG: number; visB: number;
+  /** Walk-cycle phase, radians. */
+  phase: number;
+  /** Smoothed ground speed, m/s. */
+  speed: number;
+  /** Distance/time accumulators behind the speed measurement. */
+  acc: number;
+  accT: number;
+  measured: number;
+  /** Smoothed render heading. */
+  yaw: number;
+  lastX: number;
+  lastZ: number;
+  /** Head look-around. */
+  lookYaw: number;
+  lookTarget: number;
+  lookTimer: number;
+  /** 0 near, 1 mid, 2 far — sticky across the hysteresis band. */
+  lod: number;
+  stamp: number;
+  role: StaffRole | null;
+}
+
+const STAFF_KEY_BASE = 1 << 22;
+
+/** Bright, high-contrast trims for staff so a uniform reads at a glance. */
+const STAFF_ACCENTS = [0xffd166, 0xe8e6f2, 0xff7a29, 0x4fd6ff];
+
+function toLinear(hex: number, out: THREE.Color): THREE.Color {
+  return out.setHex(hex, THREE.SRGBColorSpace);
+}
+
+// ---------------------------------------------------------------------------
+// Thought bubbles
+// ---------------------------------------------------------------------------
+
+const BUBBLE_COLS = 2;
+const BUBBLE_ROWS = 6;
+const CELL_W = 512;
+const CELL_H = 160;
+const BUBBLE_WORLD_W = 2.4;
+/** Closer than this and the panel would fill the frame; the guest is readable
+ *  enough on its own at that range. */
+const BUBBLE_MIN_RANGE = 5.5;
+const BUBBLE_WORLD_H = BUBBLE_WORLD_W * (CELL_H / CELL_W);
+
+interface BubbleSlot {
+  key: number;
+  text: string;
+  alpha: number;
+  /** Live while the owner still wants a bubble; otherwise it fades and frees. */
+  active: boolean;
+  x: number;
+  y: number;
+  z: number;
+  dist: number;
+}
+
+// ---------------------------------------------------------------------------
+// System
+// ---------------------------------------------------------------------------
+
 export class CrowdRenderSystem implements System {
   readonly name = 'crowd';
 
-  init(_ctx: GameContext): void {}
+  private ctx!: GameContext;
+  private group = new THREE.Group();
 
-  tick(_dt: number, _ctx: GameContext): void {}
+  private suitMat!: THREE.MeshStandardMaterial;
+  private helmetMat!: THREE.MeshStandardMaterial;
+  private visorMat!: THREE.MeshPhysicalMaterial;
 
-  update(_dt: number, _ctx: GameContext): void {}
+  private pBody!: Part;
+  private pHelmet!: Part;
+  private pVisor!: Part;
+  private pLeg!: Part;
+  private pArm!: Part;
+  private pMid!: Part;
+  private pFar!: Part;
+  private props = new Map<StaffRole, Part>();
+
+  private actors = new Map<number, Actor>();
+  private frame = 0;
+  private env: THREE.Texture | null = null;
+
+  // --- bubbles ---
+  private bubbleCanvas: HTMLCanvasElement | null = null;
+  private bubbleCtx: CanvasRenderingContext2D | null = null;
+  private bubbleTex: THREE.CanvasTexture | null = null;
+  private bubbleMat: THREE.MeshBasicMaterial | null = null;
+  private bubbleMesh: THREE.InstancedMesh | null = null;
+  private bubbleCell!: THREE.InstancedBufferAttribute;
+  private bubbleAlpha!: THREE.InstancedBufferAttribute;
+  private slots: BubbleSlot[] = [];
+  private redraw: number[] = [];
+  private texDirty = false;
+  /** Reusable shortlist for the nearest talkers; never reallocated. */
+  private candDist = new Float32Array(MAX_BUBBLES);
+  private candGuest: Array<Guest | null> = new Array<Guest | null>(MAX_BUBBLES).fill(null);
+
+  // ---------------------------------------------------------------------
+  // Init
+  // ---------------------------------------------------------------------
+
+  init(ctx: GameContext): void {
+    this.ctx = ctx;
+    this.group.name = 'crowd';
+    ctx.world.add(this.group);
+
+    this.suitMat = makeSuitMaterial();
+    this.helmetMat = makeHelmetMaterial();
+    this.visorMat = makeVisorMaterial();
+
+    const cap = CROWD_CAP;
+    const near = Math.min(cap, NEAR_CAP);
+
+    this.pBody = new Part(buildBody(), this.suitMat, near, 'crowd.body');
+    this.pHelmet = new Part(buildHelmet(), this.helmetMat, near, 'crowd.helmet');
+    this.pVisor = new Part(buildVisor(), this.visorMat, near, 'crowd.visor', 'visor');
+    this.pLeg = new Part(buildLeg(), this.suitMat, near * 2, 'crowd.leg');
+    this.pArm = new Part(buildArm(), this.suitMat, near * 2, 'crowd.arm');
+    // Prefixed `billboard.` so the lighting system's shadow policy leaves these
+    // tiers out of the shadow map — see the file header.
+    this.pMid = new Part(buildMid(), this.suitMat, cap, 'billboard.crowd.mid');
+    this.pFar = new Part(buildFar(), this.suitMat, cap, 'billboard.crowd.far');
+
+    for (const p of [this.pBody, this.pHelmet, this.pVisor, this.pLeg, this.pArm, this.pMid, this.pFar]) {
+      this.group.add(p.mesh);
+    }
+
+    for (const role of ['janitor', 'mechanic', 'entertainer', 'security'] as StaffRole[]) {
+      const part = new Part(buildProp(role), this.suitMat, STAFF_CAP, `crowd.prop.${role}`);
+      this.props.set(role, part);
+      this.group.add(part.mesh);
+    }
+
+    this.buildBubbles();
+  }
+
+  // ---------------------------------------------------------------------
+  // Bubbles
+  // ---------------------------------------------------------------------
+
+  private buildBubbles(): void {
+    const canvas = document.createElement('canvas');
+    canvas.width = CELL_W * BUBBLE_COLS;
+    canvas.height = CELL_H * BUBBLE_ROWS;
+    const c2d = canvas.getContext('2d');
+    if (!c2d) return;
+    c2d.clearRect(0, 0, canvas.width, canvas.height);
+
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.wrapS = THREE.ClampToEdgeWrapping;
+    tex.wrapT = THREE.ClampToEdgeWrapping;
+    tex.minFilter = THREE.LinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.generateMipmaps = false;
+    tex.needsUpdate = true;
+
+    const mat = new THREE.MeshBasicMaterial({
+      map: tex,
+      transparent: true,
+      depthWrite: false,
+      depthTest: true,
+      side: THREE.DoubleSide,
+      toneMapped: true,
+    });
+    mat.name = 'bubble.thought';
+
+    const cellScale = new THREE.Vector2(1 / BUBBLE_COLS, 1 / BUBBLE_ROWS);
+    mat.onBeforeCompile = (shader) => {
+      shader.uniforms.uCellScale = { value: cellScale };
+      shader.vertexShader = `
+attribute vec2 aCell;
+attribute float aAlpha;
+uniform vec2 uCellScale;
+varying float vAlpha;
+` + shader.vertexShader.replace(
+        '#include <uv_vertex>',
+        `#include <uv_vertex>
+  vMapUv = uv * uCellScale + aCell;
+  vAlpha = aAlpha;`,
+      );
+      shader.fragmentShader = `
+varying float vAlpha;
+` + shader.fragmentShader.replace(
+        '#include <map_fragment>',
+        `#include <map_fragment>
+  diffuseColor.a *= vAlpha;
+  if ( diffuseColor.a < 0.004 ) discard;`,
+      );
+    };
+    mat.customProgramCacheKey = () => 'cosmic-crowd-bubble';
+
+    // Anchored at the bottom edge so the tail sits over the guest's head.
+    const quad = new THREE.PlaneGeometry(1, 1);
+    quad.translate(0, 0.5, 0);
+
+    const cells = new THREE.InstancedBufferAttribute(new Float32Array(MAX_BUBBLES * 2), 2);
+    const alphas = new THREE.InstancedBufferAttribute(new Float32Array(MAX_BUBBLES), 1);
+    quad.setAttribute('aCell', cells);
+    quad.setAttribute('aAlpha', alphas);
+
+    const mesh = new THREE.InstancedMesh(quad, mat, MAX_BUBBLES);
+    mesh.name = 'bubble.thoughts';
+    mesh.frustumCulled = false;
+    mesh.castShadow = false;
+    mesh.receiveShadow = false;
+    mesh.renderOrder = 6;
+    mesh.count = 0;
+    mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+
+    for (let i = 0; i < MAX_BUBBLES; i++) {
+      this.slots.push({ key: -1, text: '', alpha: 0, active: false, x: 0, y: 0, z: 0, dist: 0 });
+      cells.setXY(i, (i % BUBBLE_COLS) / BUBBLE_COLS, Math.floor(i / BUBBLE_COLS) / BUBBLE_ROWS);
+    }
+    cells.needsUpdate = true;
+
+    this.bubbleCanvas = canvas;
+    this.bubbleCtx = c2d;
+    this.bubbleTex = tex;
+    this.bubbleMat = mat;
+    this.bubbleMesh = mesh;
+    this.bubbleCell = cells;
+    this.bubbleAlpha = alphas;
+    this.group.add(mesh);
+  }
+
+  /** Render one bubble cell. Cheap enough to do a couple per frame, no more. */
+  private paintCell(slot: number, text: string): void {
+    const c = this.bubbleCtx;
+    if (!c) return;
+    const col = slot % BUBBLE_COLS;
+    const row = Math.floor(slot / BUBBLE_COLS);
+    const ox = col * CELL_W;
+    const oy = row * CELL_H;
+
+    c.clearRect(ox, oy, CELL_W, CELL_H);
+    if (!text) return;
+
+    const pad = 10;
+    const x = ox + pad;
+    const y = oy + pad;
+    const w = CELL_W - pad * 2;
+    const h = CELL_H - pad * 2 - 26;   // leave room for the tail
+    const r = 26;
+
+    c.save();
+    c.beginPath();
+    c.moveTo(x + r, y);
+    c.lineTo(x + w - r, y);
+    c.quadraticCurveTo(x + w, y, x + w, y + r);
+    c.lineTo(x + w, y + h - r);
+    c.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+    // Tail, pointing down at the guest.
+    c.lineTo(ox + CELL_W * 0.54, y + h);
+    c.lineTo(ox + CELL_W * 0.46, y + h + 24);
+    c.lineTo(ox + CELL_W * 0.42, y + h);
+    c.lineTo(x + r, y + h);
+    c.quadraticCurveTo(x, y + h, x, y + h - r);
+    c.lineTo(x, y + r);
+    c.quadraticCurveTo(x, y, x + r, y);
+    c.closePath();
+
+    c.fillStyle = 'rgba(11, 13, 26, 0.88)';
+    c.fill();
+    c.lineWidth = 4;
+    c.strokeStyle = 'rgba(79, 214, 255, 0.85)';
+    c.stroke();
+
+    // Soft inner highlight along the top edge — reads as glass, not a sticker.
+    c.beginPath();
+    c.moveTo(x + r, y + 5);
+    c.lineTo(x + w - r, y + 5);
+    c.lineWidth = 3;
+    c.strokeStyle = 'rgba(180, 235, 255, 0.18)';
+    c.stroke();
+
+    // --- text -------------------------------------------------------------
+    c.fillStyle = '#eef3ff';
+    c.textAlign = 'center';
+    c.textBaseline = 'middle';
+    c.font = '600 40px ui-sans-serif, system-ui, "Segoe UI", Roboto, Helvetica, Arial, sans-serif';
+
+    const maxW = w - 44;
+    const words = text.split(' ');
+    const lines: string[] = [];
+    let line = '';
+    for (const word of words) {
+      const test = line ? `${line} ${word}` : word;
+      if (c.measureText(test).width > maxW && line) {
+        lines.push(line);
+        line = word;
+        if (lines.length === 2) break;
+      } else {
+        line = test;
+      }
+    }
+    if (lines.length < 2 && line) lines.push(line);
+    if (lines.length === 2 && c.measureText(lines[1]).width > maxW) {
+      let t = lines[1];
+      while (t.length > 1 && c.measureText(`${t}…`).width > maxW) t = t.slice(0, -1);
+      lines[1] = `${t}…`;
+    }
+
+    const cx = ox + CELL_W / 2;
+    const cy = y + h / 2;
+    if (lines.length === 1) {
+      c.fillText(lines[0], cx, cy);
+    } else {
+      c.fillText(lines[0], cx, cy - 24);
+      c.fillText(lines[1], cx, cy + 24);
+    }
+    c.restore();
+    this.texDirty = true;
+  }
+
+  // ---------------------------------------------------------------------
+  // Per-frame
+  // ---------------------------------------------------------------------
+
+  update(dt: number, ctx: GameContext): void {
+    uTime.value = ctx.timeUniform.value;
+    this.frame += 1;
+    this.syncEnvironment();
+
+    const camera = ctx.camera;
+    const cx = camera.position.x;
+    const cy = camera.position.y;
+    const cz = camera.position.z;
+
+    camera.updateMatrixWorld();
+    _proj.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    _frustum.setFromProjectionMatrix(_proj);
+
+    this.pBody.begin();
+    this.pHelmet.begin();
+    this.pVisor.begin();
+    this.pLeg.begin();
+    this.pArm.begin();
+    this.pMid.begin();
+    this.pFar.begin();
+    for (const p of this.props.values()) p.begin();
+
+    // A real frame can be long (tab restore, a heavy build step); clamp so the
+    // walk cycle never teleports several strides forward in one update.
+    const step = Math.min(dt, 0.1);
+    const t = ctx.timeUniform.value;
+
+    for (const g of state.guests.values()) {
+      if (g.goal.kind === 'onRide') continue;   // strapped in; the ride owns them
+      this.drawCharacter(
+        g.id, g, g.pos.x, g.pos.y, g.pos.z, g.heading, g.look.scale, null,
+        g.goal.kind === 'queue', step, t, cx, cy, cz,
+      );
+    }
+    for (const s of state.staff.values()) {
+      this.drawCharacter(
+        STAFF_KEY_BASE + s.id, s, s.pos.x, s.pos.y, s.pos.z, s.heading, 1.02, s.role,
+        false, step, t, cx, cy, cz,
+      );
+    }
+
+    this.pBody.end();
+    this.pHelmet.end();
+    this.pVisor.end();
+    this.pLeg.end();
+    this.pArm.end();
+    this.pMid.end();
+    this.pFar.end();
+    for (const p of this.props.values()) p.end();
+
+    this.updateBubbles(step, camera, cx, cy, cz);
+
+    if (this.frame % 120 === 0) this.sweepActors();
+  }
+
+  /** Keep the cloned materials on the sky's PMREM env map. */
+  private syncEnvironment(): void {
+    const env = getEnvironment();
+    if (env === this.env) return;
+    this.env = env;
+    for (const m of [this.suitMat, this.helmetMat, this.visorMat]) {
+      m.envMap = env;
+      m.needsUpdate = true;
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // One character
+  // ---------------------------------------------------------------------
+
+  private drawCharacter(
+    key: number,
+    src: Guest | Staff,
+    px: number,
+    py: number,
+    pz: number,
+    heading: number,
+    scale: number,
+    role: StaffRole | null,
+    queueing: boolean,
+    dt: number,
+    time: number,
+    camX: number,
+    camY: number,
+    camZ: number,
+  ): void {
+    const a = this.actorFor(key, src, scale, role);
+    a.stamp = this.frame;
+
+    // --- kinematics (cheap; runs even for culled characters so nobody pops
+    //     back into view mid-stride with a frozen pose) ---------------------
+    // Speed is *measured*, not read from `guest.speed`: a guest shuffling up a
+    // queue and a guest striding down the midway share a `speed` field but need
+    // very different cadences.
+    //
+    // It has to be measured over a window rather than per frame. The simulation
+    // steps at 20 Hz while this runs at 60, so a naive `moved / dt` reads three
+    // times the true speed on tick frames and zero on the two frames between —
+    // which comes out as a visible three-frame limp. Accumulating distance over
+    // a fifth of a second spans at least four sim steps at any clock speed.
+    a.acc += Math.hypot(px - a.lastX, pz - a.lastZ);
+    a.accT += dt;
+    a.lastX = px;
+    a.lastZ = pz;
+    if (a.accT >= 0.2) {
+      a.measured = Math.min(a.acc / a.accT, 5);
+      a.acc = 0;
+      a.accT = 0;
+    }
+    a.speed += (a.measured - a.speed) * (1 - Math.exp(-9 * dt));
+
+    a.yaw += angleDelta(a.yaw, heading) * (1 - Math.exp(-8 * dt));
+
+    const stride = clamp(a.speed / 1.55, 0, 1.25);
+    const walking = a.speed > 0.16;
+    if (walking) {
+      // Low gravity: a slightly lazier cadence than an earthbound walk.
+      a.phase += TAU * (0.35 + a.speed * 0.42) * dt;
+      if (a.phase > TAU) a.phase -= TAU;
+    } else {
+      // Idle characters keep the cycle drifting so nobody freezes mid-step.
+      a.phase += TAU * 0.06 * dt;
+      if (a.phase > TAU) a.phase -= TAU;
+    }
+
+    // Look-around: a new target every few seconds, eased.
+    a.lookTimer -= dt;
+    if (a.lookTimer <= 0) {
+      const r = hash2(a.key, this.frame & 1023, 0x10c);
+      a.lookTimer = 1.8 + r * 3.4;
+      a.lookTarget = walking ? (r - 0.5) * 0.35 : (r - 0.5) * 1.5;
+    }
+    a.lookYaw += (a.lookTarget - a.lookYaw) * (1 - Math.exp(-3.2 * dt));
+
+    // --- cull + LOD --------------------------------------------------------
+    const dx = px - camX;
+    const dy = py - camY;
+    const dz = pz - camZ;
+    const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+
+    // The band widens for whichever tier the character is already in, so a
+    // guest loitering on a boundary does not strobe between forms.
+    const nearEdge = LOD_NEAR + (a.lod === 0 ? LOD_HYST : 0);
+    const midEdge = LOD_MID + (a.lod <= 1 ? LOD_HYST : 0);
+    a.lod = dist < nearEdge ? 0 : dist < midEdge ? 1 : 2;
+
+    _sphere.center.set(px, py + 0.9 * a.scale, pz);
+    _sphere.radius = 1.25 * a.scale;
+    if (!_frustum.intersectsSphere(_sphere)) return;
+
+    // --- pose --------------------------------------------------------------
+    const seedT = time + a.seed * 37;
+    const phase = a.phase;
+    const sinP = Math.sin(phase);
+    const cosP = Math.cos(phase);
+
+    // Pelvis rises at mid-stance (legs together) and dips at full stride.
+    let bob = walking ? 0.024 * stride * Math.cos(2 * phase) : 0;
+    // Idle: breathing plus a slow weight shift.
+    const sway = Math.sin(seedT * 0.8);
+    const fidget = queueing ? Math.sin(seedT * 2.3) : 0;
+    if (!walking) bob += Math.sin(seedT * 0.9) * 0.007;
+
+    const roll = walking
+      ? sinP * 0.05 * stride
+      : sway * 0.026 + fidget * 0.02;
+    const pitch = walking ? -0.075 * stride : (queueing ? 0.012 * fidget : 0.01 * sway);
+    const yawSway = walking ? sinP * 0.045 * stride : sway * 0.03;
+
+    _v.set(px, py, pz);
+    _e.set(0, a.yaw, 0, 'YXZ');
+    _q.setFromEuler(_e);
+    _s.setScalar(a.scale);
+    _hip.compose(_v, _q, _s);
+
+    // Hip-local: bob + lean, in the character's own frame.
+    _v2.set(!walking ? sway * 0.012 : 0, HIP_Y + bob, 0);
+    _e.set(pitch, yawSway, roll, 'YXZ');
+    _q.setFromEuler(_e);
+    _local.compose(_v2, _q, _one);
+    // Every other part hangs off this one matrix, so it must not be scratch
+    // that the limb loops below reuse.
+    _body.multiplyMatrices(_hip, _local);
+
+    if (a.lod === 2) {
+      this.pFar.add(_body, a);
+      return;
+    }
+    if (a.lod === 1) {
+      if (this.pMid.add(_body, a)) return;
+      this.pFar.add(_body, a);
+      return;
+    }
+
+    if (!this.pBody.add(_body, a)) {
+      // Near tier is full — this character is further away than the ones that
+      // got in, so the merged form is the right place for it.
+      if (!this.pMid.add(_body, a)) this.pFar.add(_body, a);
+      return;
+    }
+
+    // --- head --------------------------------------------------------------
+    const headYaw = a.lookYaw + (walking ? -sinP * 0.04 : 0);
+    const headPitch = walking ? -0.03 * stride : Math.sin(seedT * 0.55) * 0.05;
+    _v2.set(0, NECK_LOCAL_Y, 0);
+    _e.set(headPitch, headYaw, walking ? -sinP * 0.02 : 0, 'YXZ');
+    _q.setFromEuler(_e);
+    _local.compose(_v2, _q, _one);
+    _head.multiplyMatrices(_body, _local);
+    this.pHelmet.add(_head, a);
+    this.pVisor.add(_head, a);
+
+    // --- legs --------------------------------------------------------------
+    // Each leg is stretched along its own axis so the sole lands exactly on the
+    // ground: rigid legs rotating about a bobbing hip is the classic "guests
+    // hover" tell, and it is very visible at street level.
+    const swingAmp = walking ? 0.30 + 0.32 * stride : 0;
+    for (let s = 0; s < 2; s++) {
+      const side = s === 0 ? -1 : 1;
+      const lp = s === 0 ? phase : phase + Math.PI;
+      const swing = walking ? Math.sin(lp) * swingAmp : side * 0.035 + (queueing ? fidget * 0.05 * side : 0);
+      // Airborne while the leg travels forward; peak clearance at mid-swing.
+      const lift = walking ? Math.max(0, Math.cos(lp)) * 0.075 * stride : 0;
+      const cosS = Math.max(0.35, Math.cos(swing));
+      const stretch = clamp((HIP_Y + bob - lift) / (LEG_LEN * cosS), 0.86, 1.14);
+
+      _v2.set(side * HIP_X, 0, 0);
+      _e.set(swing, 0, side * 0.02, 'XYZ');
+      _q.setFromEuler(_e);
+      _s.set(1, stretch, 1);
+      _local.compose(_v2, _q, _s);
+      _out.multiplyMatrices(_body, _local);
+      this.pLeg.add(_out, a);
+    }
+
+    // --- arms --------------------------------------------------------------
+    // Checking the time in a long queue: a short, telegraphed gesture on a
+    // per-character clock, so a line of guests never does it in unison.
+    const watch = queueing && ((seedT * 0.12) % 1) < 0.14;
+    for (let s = 0; s < 2; s++) {
+      const side = s === 0 ? -1 : 1;
+      let swing = walking ? -Math.sin(s === 0 ? phase : phase + Math.PI) * swingAmp * 0.72 : 0;
+      let splay = 0.14;
+      if (!walking) {
+        swing = Math.sin(seedT * 0.7 + s) * 0.06 + (queueing ? fidget * 0.09 : 0);
+        splay = 0.11 + (queueing ? Math.abs(fidget) * 0.04 : 0);
+      }
+      if (watch && s === 1) {
+        swing = -1.15;
+        splay = 0.55;
+      }
+      _v2.set(side * SHOULDER_X, SHOULDER_LOCAL_Y, 0);
+      _e.set(swing, 0, side * splay, 'XYZ');
+      _q.setFromEuler(_e);
+      _local.compose(_v2, _q, _one);
+      _arm.multiplyMatrices(_body, _local);
+      this.pArm.add(_arm, a);
+
+      // Staff carry their tool in the right hand; the security cap rides the
+      // helmet instead, so it is anchored off the head matrix.
+      if (role && s === 1) {
+        const part = this.props.get(role);
+        if (part) {
+          if (role === 'security') {
+            part.add(_head, a);
+          } else {
+            _v2.set(0, -0.40, 0.02);
+            _e.set(0.15, 0, 0, 'XYZ');
+            _q.setFromEuler(_e);
+            _local.compose(_v2, _q, _one);
+            _out.multiplyMatrices(_arm, _local);
+            part.add(_out, a);
+          }
+        }
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Actors
+  // ---------------------------------------------------------------------
+
+  private actorFor(key: number, src: Guest | Staff, scale: number, role: StaffRole | null): Actor {
+    let a = this.actors.get(key);
+    if (a) return a;
+
+    const seed = hash2(key, 7, 0xc0ffee);
+    let suitHex: number;
+    let accentHex: number;
+    let visorHex: number;
+
+    if (role) {
+      suitHex = STAFF_COLORS[role] ?? 0xe8e6f2;
+      accentHex = STAFF_ACCENTS[(src as Staff).look.accent % STAFF_ACCENTS.length];
+      visorHex = GUEST_VISOR_COLORS[(key * 3) % GUEST_VISOR_COLORS.length];
+    } else {
+      const look = (src as Guest).look;
+      suitHex = GUEST_SUIT_COLORS[look.suit % GUEST_SUIT_COLORS.length];
+      // Never let the accent land on the suit colour — a monochrome astronaut
+      // loses all of its shape reads.
+      let ai = look.accent % GUEST_SUIT_COLORS.length;
+      if (ai === look.suit % GUEST_SUIT_COLORS.length) {
+        ai = (ai + 5) % GUEST_SUIT_COLORS.length;
+      }
+      accentHex = GUEST_SUIT_COLORS[ai];
+      visorHex = GUEST_VISOR_COLORS[look.visor % GUEST_VISOR_COLORS.length];
+    }
+
+    toLinear(suitHex, _col);
+    const sr = _col.r, sg = _col.g, sb = _col.b;
+    toLinear(accentHex, _col);
+    const ar = _col.r, ag = _col.g, ab = _col.b;
+    // Lifted well off black: the visor is metal, so this value *is* its
+    // reflection tint and a dark one would swallow the sky it should mirror.
+    toLinear(visorHex, _col);
+    const vr = clamp(0.26 + _col.r * 4.0, 0, 0.92);
+    const vg = clamp(0.34 + _col.g * 4.0, 0, 0.94);
+    const vb = clamp(0.46 + _col.b * 4.0, 0, 0.98);
+
+    a = {
+      key,
+      seed,
+      scale,
+      suitR: sr, suitG: sg, suitB: sb,
+      accR: ar, accG: ag, accB: ab,
+      visR: vr, visG: vg, visB: vb,
+      phase: seed * TAU,
+      speed: 0,
+      acc: 0,
+      accT: 0,
+      measured: 0,
+      yaw: src.heading,
+      lastX: src.pos.x,
+      lastZ: src.pos.z,
+      lookYaw: 0,
+      lookTarget: 0,
+      lookTimer: seed * 3,
+      lod: 1,
+      stamp: this.frame,
+      role,
+    };
+    this.actors.set(key, a);
+    return a;
+  }
+
+  private sweepActors(): void {
+    const cutoff = this.frame - 240;
+    for (const [key, a] of this.actors) {
+      if (a.stamp < cutoff) this.actors.delete(key);
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Thought bubbles
+  // ---------------------------------------------------------------------
+
+  private updateBubbles(
+    dt: number,
+    camera: THREE.PerspectiveCamera,
+    camX: number,
+    camY: number,
+    camZ: number,
+  ): void {
+    const mesh = this.bubbleMesh;
+    if (!mesh) return;
+
+    // 1. Keep the slots whose owner still has something to say.
+    for (const slot of this.slots) {
+      if (!slot.active) continue;
+      const g = state.guests.get(slot.key);
+      if (!g || g.thoughtTimer <= 0 || g.thought !== slot.text || g.goal.kind === 'onRide') {
+        slot.active = false;
+        continue;
+      }
+      const dx = g.pos.x - camX;
+      const dy = g.pos.y - camY;
+      const dz = g.pos.z - camZ;
+      const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
+      if (d > BUBBLE_RANGE + 10 || d < BUBBLE_MIN_RANGE * 0.6) {
+        slot.active = false;
+        continue;
+      }
+      const a = this.actors.get(g.id);
+      slot.x = g.pos.x;
+      slot.y = g.pos.y + (a ? a.scale : 1) * 1.82;
+      slot.z = g.pos.z;
+      slot.dist = d;
+    }
+
+    // 2. Fill free slots with the nearest unclaimed talkers. One scan of the
+    //    crowd, keeping a tiny insertion-sorted shortlist — a pass per free
+    //    slot would be twelve full walks of a six-hundred-guest map per frame.
+    let free = 0;
+    for (const s of this.slots) if (!s.active && s.alpha <= 0.02) free += 1;
+    if (free > 0) {
+      const want = Math.min(free, MAX_BUBBLES);
+      let found = 0;
+      for (const g of state.guests.values()) {
+        if (g.thoughtTimer <= 0 || !g.thought || g.goal.kind === 'onRide') continue;
+        let taken = false;
+        for (const s of this.slots) {
+          if (s.key === g.id && (s.active || s.alpha > 0)) { taken = true; break; }
+        }
+        if (taken) continue;
+        const dx = g.pos.x - camX;
+        const dy = g.pos.y - camY;
+        const dz = g.pos.z - camZ;
+        const d = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        if (d >= BUBBLE_RANGE || d < BUBBLE_MIN_RANGE) continue;
+        if (found === want && d >= this.candDist[found - 1]) continue;
+        _sphere.center.set(g.pos.x, g.pos.y + 1.6, g.pos.z);
+        _sphere.radius = 2;
+        if (!_frustum.intersectsSphere(_sphere)) continue;
+
+        let at = found < want ? found : want - 1;
+        while (at > 0 && this.candDist[at - 1] > d) {
+          this.candDist[at] = this.candDist[at - 1];
+          this.candGuest[at] = this.candGuest[at - 1];
+          at -= 1;
+        }
+        this.candDist[at] = d;
+        this.candGuest[at] = g;
+        if (found < want) found += 1;
+      }
+
+      for (let i = 0; i < found; i++) {
+        const g = this.candGuest[i];
+        if (!g) continue;
+        let idx = -1;
+        for (let s = 0; s < this.slots.length; s++) {
+          if (!this.slots[s].active && this.slots[s].alpha <= 0.02) { idx = s; break; }
+        }
+        if (idx < 0) break;
+        const slot = this.slots[idx];
+        const a = this.actors.get(g.id);
+        slot.key = g.id;
+        slot.text = g.thought;
+        slot.active = true;
+        slot.alpha = 0;
+        slot.x = g.pos.x;
+        slot.y = g.pos.y + (a ? a.scale : 1) * 1.82;
+        slot.z = g.pos.z;
+        slot.dist = this.candDist[i];
+        if (this.redraw.indexOf(idx) < 0) this.redraw.push(idx);
+      }
+      this.candGuest.fill(null);
+    }
+
+    // 3. Repaint at most two cells per frame — a full atlas re-upload is the
+    //    only expensive thing bubbles do, and it never needs to be urgent.
+    for (let i = 0; i < 2 && this.redraw.length > 0; i++) {
+      const idx = this.redraw.shift();
+      if (idx === undefined) break;
+      this.paintCell(idx, this.slots[idx].text);
+    }
+    if (this.texDirty && this.bubbleTex) {
+      this.bubbleTex.needsUpdate = true;
+      this.texDirty = false;
+    }
+
+    // 4. Fade and place.
+    let n = 0;
+    const camQ = camera.quaternion;
+    for (let i = 0; i < this.slots.length; i++) {
+      const s = this.slots[i];
+      const target = s.active ? 1 : 0;
+      s.alpha += (target - s.alpha) * (1 - Math.exp(-6 * dt));
+      if (s.alpha <= 0.01) {
+        s.alpha = 0;
+        this.bubbleAlpha.setX(i, 0);
+        continue;
+      }
+      // Sized by distance so the bubble holds a roughly constant *screen* size.
+      // A fixed world size is worse in both directions: unreadable across the
+      // park, and a wall of panel across the frame when a guest walks past the
+      // lens. Clamped at both ends so it never shrinks below the text's
+      // legibility floor or grows past the head it belongs to.
+      const grow = clamp(s.dist / 15, 0.42, 3.3);
+      const pop = 0.86 + 0.14 * s.alpha;
+      _v.set(s.x, s.y + (0.10 + 0.22 * grow) * s.alpha, s.z);
+      _s.set(BUBBLE_WORLD_W * grow * pop, BUBBLE_WORLD_H * grow * pop, 1);
+      _local.compose(_v, camQ, _s);
+      mesh.setMatrixAt(n, _local);
+      // Instances are drawn in slot order, so the cell attribute has to follow
+      // the compaction rather than staying pinned to the slot index.
+      this.bubbleCell.setXY(n, (i % BUBBLE_COLS) / BUBBLE_COLS, Math.floor(i / BUBBLE_COLS) / BUBBLE_ROWS);
+      this.bubbleAlpha.setX(n, s.alpha);
+      n += 1;
+    }
+    mesh.count = n;
+    mesh.visible = n > 0;
+    if (n > 0) {
+      mesh.instanceMatrix.needsUpdate = true;
+      this.bubbleCell.needsUpdate = true;
+      this.bubbleAlpha.needsUpdate = true;
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // Teardown
+  // ---------------------------------------------------------------------
+
+  dispose(): void {
+    for (const p of [this.pBody, this.pHelmet, this.pVisor, this.pLeg, this.pArm, this.pMid, this.pFar]) {
+      if (p) p.dispose();
+    }
+    for (const p of this.props.values()) p.dispose();
+    this.props.clear();
+
+    this.suitMat?.dispose();
+    this.helmetMat?.dispose();
+    this.visorMat?.dispose();
+
+    if (this.bubbleMesh) {
+      this.bubbleMesh.geometry.dispose();
+      this.bubbleMesh.dispose();
+      this.bubbleMesh = null;
+    }
+    this.bubbleMat?.dispose();
+    this.bubbleTex?.dispose();
+    this.bubbleMat = null;
+    this.bubbleTex = null;
+    this.bubbleCtx = null;
+    this.bubbleCanvas = null;
+    this.slots.length = 0;
+    this.redraw.length = 0;
+
+    this.group.removeFromParent();
+    this.group.clear();
+    this.actors.clear();
+  }
 }

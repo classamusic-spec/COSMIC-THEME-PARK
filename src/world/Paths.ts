@@ -58,11 +58,15 @@ const DECK_THICK = 0.24;
 /** Width of the rim band that carries the kerb / chamfer. */
 const EDGE_BAND = 0.26;
 /**
- * Rim vertices drop by this, so two joined tiles read as a V-groove seam.
- * Deliberately tiny: the panel seams belong to the *texture*, and a deep
- * geometric groove every 4 m turns a plaza into graph paper.
+ * Chamfer at the *outer* rim of the walkway, where the kerb lands.
+ *
+ * It used to run along every tile boundary as a "seam". That is a concave
+ * crease every 4 m, and SSAO obligingly drew a dark line down each one — the
+ * plaza came out looking like graph paper, with the grid visible from the far
+ * side of the park. Panel seams are the texture's job; geometry only breaks
+ * where the walkway actually ends.
  */
-const EDGE_DROP = 0.012;
+const EDGE_DROP = 0.03;
 /** Kerb height above the deck. Ankle height — you can step over it. */
 const KERB_H = 0.17;
 /** Queue railing top rail. The art bible says handrails live at 1.0 m. */
@@ -76,11 +80,15 @@ const SMOOTH_PASSES = 7;
 const SMOOTH_MIX = 0.62;
 
 /**
- * Metres of world per texture repeat. The plaza pack lays four panels per
- * repeat, so 6 m gives 1.5 m deck plates — big enough not to alias into a
- * second grid on top of the tile grid.
+ * Metres of world per texture repeat on the deck.
+ *
+ * The plaza pack lays four panels per repeat, so 16 m puts a grout joint every
+ * 4 m — and because deck UVs are world-space and tile edges are multiples of
+ * 4 m, those joints land *exactly* on the tile boundaries. One deck plate per
+ * tile, one grid instead of two. Anything smaller cross-hatches the texture's
+ * panel grid against the build grid and the midway comes out as graph paper.
  */
-const PANEL_DECK = 6;
+const PANEL_DECK = 16;
 const PANEL_METAL = 2;
 
 /** Reconciliation scan interval (s). Catches terrain edits and silent writes. */
@@ -139,15 +147,17 @@ const PAINT: Record<PathStyle, StylePaint> = {
   // Deck plate with a signal-orange kerb cap — fairground boardwalk. The rim
   // is the same hue a shade down, not a second colour: a high-contrast frame
   // around every tile is what makes a tiled floor look like a spreadsheet.
-  plasteel: { deck: 0xcbc8da, rim: 0xbcb9cc, kerb: 0xe0dded, accent: 0xff7a29 },
+  plasteel: { deck: 0xcbc8da, rim: 0xa6a3b8, kerb: 0xe0dded, accent: 0xff7a29 },
   // Darker, cooler deck so the crystal inlay has something to burn against.
-  glowstone: { deck: 0xa9a6bf, rim: 0x9c99b3, kerb: 0xcecbdd, accent: 0x4fd6ff },
-  gantry: { deck: 0x9ba1b1, rim: 0x8f95a6, kerb: 0xb4bbcb, accent: 0xffd166 },
-  queue: { deck: 0xbfbcd0, rim: 0xb2afc4, kerb: 0xe0dded, accent: 0xff7a29 },
+  glowstone: { deck: 0xa9a6bf, rim: 0x8b889f, kerb: 0xcecbdd, accent: 0x4fd6ff },
+  gantry: { deck: 0xb9c0cf, rim: 0x9aa1b1, kerb: 0xc6cdda, accent: 0xffd166 },
+  queue: { deck: 0xbfbcd0, rim: 0x9e9bb0, kerb: 0xe0dded, accent: 0xff7a29 },
 };
 
 const BARE_METAL = 0xc8ccd8;
 const DARK_STEEL = 0x8f94a6;
+/** Litter is knocked toward this before it is placed. */
+const GREY_PAPER = new THREE.Color(0.42, 0.41, 0.45);
 
 // ---------------------------------------------------------------------------
 // Network state
@@ -286,12 +296,15 @@ function scanTopology(): boolean {
         tileMask[t] = m;
         changed = true;
         dirtyTiles.add(t);
-        // Neighbours share the seam, so their rim treatment may change too.
-        for (let d = 0; d < 4; d++) {
-          const nx = x + DIR_DX[d];
-          const nz = z + DIR_DZ[d];
-          if (nx < 0 || nz < 0 || nx >= GRID_W || nz >= GRID_H) continue;
-          dirtyTiles.add(nz * GRID_W + nx);
+        // Neighbours share the seam, so their rim treatment may change — and
+        // the diagonals decide whether a neighbour is a crossing or a plaza.
+        for (let dz = -1; dz <= 1; dz++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            const nx = x + dx;
+            const nz = z + dz;
+            if (nx < 0 || nz < 0 || nx >= GRID_W || nz >= GRID_H) continue;
+            dirtyTiles.add(nz * GRID_W + nx);
+          }
         }
       }
     }
@@ -588,7 +601,6 @@ interface TileFrame {
   mask: number;
   style: PathStyle;
   paint: StylePaint;
-  seed: number;
 }
 
 function heightAt(f: TileFrame, u: number, v: number): number {
@@ -610,25 +622,41 @@ function edgeFrame(f: TileFrame, d: number): {
   }
 }
 
-/** Deck plate: a 3x3 grid of panels with a dropped rim band. */
+/**
+ * Deck plate: a 3x3 grid of panels. Only the bands that run along an *open*
+ * edge are chamfered and tinted; a tile that continues into its neighbour is
+ * dead flat and the same colour all the way across, so a plaza reads as one
+ * poured surface rather than a stack of coasters.
+ */
 function emitDeck(f: TileFrame, b: Builder, base: number, rim: number): void {
   const band = EDGE_BAND / TILE;
   const bs = [0, band, 1 - band, 1];
+  // Which of N/E/S/W are open, as a per-corner drop test.
+  const openN = !(f.mask & 1);
+  const openE = !(f.mask & 2);
+  const openS = !(f.mask & 4);
+  const openW = !(f.mask & 8);
+  const tileTone = hash2(f.x, f.z, 0x9a3);
+  const drop = (u: number, v: number): number =>
+    ((u === 0 && openW) || (u === 1 && openE) || (v === 0 && openN) || (v === 1 && openS))
+      ? EDGE_DROP : 0;
+
   for (let j = 0; j < 3; j++) {
     for (let i = 0; i < 3; i++) {
       const u0 = bs[i], u1 = bs[i + 1], v0 = bs[j], v1 = bs[j + 1];
-      const outer = i === 0 || i === 2 || j === 0 || j === 2;
-      // Per-plate tone jitter. Bonded decking is laid panel by panel and no
-      // two panels weather identically; without this a midway is one flat
-      // value and the whole walkway reads as printed vinyl.
-      const jitter = 0.9 + hash2(f.x * 3 + i, f.z * 3 + j, 0x9a3) * 0.2;
+      const outer =
+        (i === 0 && openW) || (i === 2 && openE) || (j === 0 && openN) || (j === 2 && openS);
+      // Per-plate tone jitter — one tone per tile, because one tile is one
+      // bonded plate. No two plates weather identically, and without this a
+      // long midway is a single flat value that reads as printed vinyl.
+      const jitter = 0.92 + tileTone * 0.16;
       b.colour(outer ? rim : base, jitter);
       const px0 = f.x0 + u0 * TILE, px1 = f.x0 + u1 * TILE;
       const pz0 = f.z0 + v0 * TILE, pz1 = f.z0 + v1 * TILE;
-      const d00 = (u0 === 0 || u0 === 1 || v0 === 0 || v0 === 1) ? EDGE_DROP : 0;
-      const d10 = (u1 === 0 || u1 === 1 || v0 === 0 || v0 === 1) ? EDGE_DROP : 0;
-      const d01 = (u0 === 0 || u0 === 1 || v1 === 0 || v1 === 1) ? EDGE_DROP : 0;
-      const d11 = (u1 === 0 || u1 === 1 || v1 === 0 || v1 === 1) ? EDGE_DROP : 0;
+      const d00 = drop(u0, v0);
+      const d10 = drop(u1, v0);
+      const d01 = drop(u0, v1);
+      const d11 = drop(u1, v1);
       b.quad(
         px0, heightAt(f, u0, v0) - d00, pz0,
         px0, heightAt(f, u0, v1) - d01, pz1,
@@ -667,37 +695,43 @@ function emitFascia(f: TileFrame, elevated: boolean): void {
   }
 }
 
-/** Kerb strip along one open edge; glowstone swaps its cap for an inlay. */
+/**
+ * Kerb strip along one open edge. Glowstone gets a narrow lit reveal set into
+ * the cap rather than an emissive cap: a 0.2 m wide glowing band running the
+ * length of the promenade is a landing strip, not a walkway.
+ */
 function emitKerb(f: TileFrame, d: number): void {
   const e = edgeFrame(f, d);
-  const glowCap = f.style === 'glowstone';
+  const glow = f.style === 'glowstone';
+  bDeck.panelSize(PANEL_DECK);
   for (let i = 0; i < KERB_PROFILE.length - 1; i++) {
     const [d0, y0] = KERB_PROFILE[i];
     const [d1, y1] = KERB_PROFILE[i + 1];
     const dd = d1 - d0;
     const dy = y1 - y0;
-    const hx = e.inX * -dy;
-    const hz = e.inZ * -dy;
     const top = i === 2;
-    const target = top && glowCap ? bGlow : bDeck;
-    if (top) {
-      if (glowCap) {
-        target.panelSize(PANEL_DECK);
-        target.colour(0xdff8ff, 1);
-      } else {
-        target.panelSize(PANEL_DECK);
-        target.colour(f.paint.accent, 1);
-      }
-    } else {
-      target.panelSize(PANEL_DECK);
-      target.colour(f.paint.kerb, i === 0 ? 0.7 : 1);
-    }
-    target.quad(
+    if (top) bDeck.colour(glow ? f.paint.kerb : f.paint.accent, 1);
+    else bDeck.colour(f.paint.kerb, i === 0 ? 0.7 : 1);
+    bDeck.quad(
       e.ax + e.inX * d0, e.ya + y0, e.az + e.inZ * d0,
       e.ax + e.inX * d1, e.ya + y1, e.az + e.inZ * d1,
       e.bx + e.inX * d1, e.yb + y1, e.bz + e.inZ * d1,
       e.bx + e.inX * d0, e.yb + y0, e.bz + e.inZ * d0,
-      hx, dd, hz,
+      e.inX * -dy, dd, e.inZ * -dy,
+    );
+  }
+  if (glow) {
+    const g0 = EDGE_BAND - 0.15;
+    const g1 = EDGE_BAND - 0.09;
+    const gy = KERB_H + 0.004;
+    bGlow.panelSize(PANEL_DECK);
+    bGlow.colour(0xcdf4ff, 1);
+    bGlow.quad(
+      e.ax + e.inX * g0, e.ya + gy, e.az + e.inZ * g0,
+      e.ax + e.inX * g1, e.ya + gy, e.az + e.inZ * g1,
+      e.bx + e.inX * g1, e.yb + gy, e.bz + e.inZ * g1,
+      e.bx + e.inX * g0, e.yb + gy, e.bz + e.inZ * g0,
+      0, 1, 0,
     );
   }
 }
@@ -708,38 +742,23 @@ function emitInlay(f: TileFrame): void {
   bGlow.colour(0xbdf2ff, 1);
   const cx = (f.x0 + f.x1) * 0.5;
   const cz = (f.z0 + f.z1) * 0.5;
-  const w = 0.19;
   const lift = 0.022;
 
-  for (let d = 0; d < 4; d++) {
-    if (!(f.mask & (1 << d))) continue;
-    const dx = DIR_DX[d];
-    const dz = DIR_DZ[d];
-    const ex = cx + dx * (TILE * 0.5 - EDGE_BAND * 0.35);
-    const ez = cz + dz * (TILE * 0.5 - EDGE_BAND * 0.35);
-    // Perpendicular half-width.
-    const px = -dz * w;
-    const pz = dx * w;
-    const y0 = heightAt(f, 0.5, 0.5) + lift;
-    const y1 = pathHeightWorldLocal(f, ex, ez) + lift;
-    bGlow.quad(
-      cx + px, y0, cz + pz,
-      cx - px, y0, cz - pz,
-      ex - px, y1, ez - pz,
-      ex + px, y1, ez + pz,
-      0, 1, 0,
-    );
-  }
-
-  // Junction rosette — reads as a light fixture set into the deck.
-  const bits = popcount(f.mask);
-  const r = bits >= 3 ? 0.42 : 0.26;
+  // One crystal cabochon set into each plate, and that is all the deck gets.
+  // Strips running the length of the walkway merge with their neighbours into
+  // an unbroken rail of light, which bloom then turns into an airport runway;
+  // the continuous line the promenade wants is the kerb reveal, and this is
+  // the repeating stud that reads as *inlay* against it.
+  // Size jitter: crystal is grown, not machined, and a perfectly regular grid
+  // of identical studs reads as a machine part.
+  const r = (popcount(f.mask) >= 3 ? 0.34 : 0.24) * (0.85 + hash2(f.x, f.z, 0x4c1) * 0.3);
   const y = heightAt(f, 0.5, 0.5) + lift;
   bGlow.quad(cx - r, y, cz - r, cx - r, y, cz + r, cx + r, y, cz + r, cx + r, y, cz - r, 0, 1, 0);
-}
-
-function pathHeightWorldLocal(f: TileFrame, wx: number, wz: number): number {
-  return heightAt(f, (wx - f.x0) / TILE, (wz - f.z0) / TILE);
+  // A slim bevel collar so the stud is set *into* the plate, not stuck on it.
+  const o = r + 0.07;
+  bDeck.panelSize(PANEL_DECK);
+  bDeck.colour(f.paint.rim, 0.85);
+  bDeck.quad(cx - o, y - 0.014, cz - o, cx - o, y - 0.014, cz + o, cx + o, y - 0.014, cz + o, cx + o, y - 0.014, cz - o, 0, 1, 0);
 }
 
 /** Plasteel / queue junction: an inlaid accent ring anchoring the crossing. */
@@ -800,16 +819,22 @@ function emitGrating(f: TileFrame): void {
   bMetal.panelSize(PANEL_METAL);
   emitDeck(f, bMetal, f.paint.deck, f.paint.rim);
 
-  // Raised ribs across the tile — the grating read at mid distance.
+  // Raised ribs — the grating read at mid distance. Bars run across the
+  // direction of travel, the way real walkway grating is laid.
   const ribs = 5;
+  const travelZ = (f.mask & 0b0101) !== 0 && (f.mask & 0b1010) === 0;
   bMetal.colour(BARE_METAL, 0.92);
   for (let i = 0; i < ribs; i++) {
     const u = (i + 0.5) / ribs;
-    const x = f.x0 + u * TILE;
-    const y0 = heightAt(f, u, 0);
-    const y1 = heightAt(f, u, 1);
-    const ym = (y0 + y1) * 0.5;
-    bMetal.box(x, ym + 0.035, (f.z0 + f.z1) * 0.5, 0.07, 0.045, TILE * 0.5, true, false);
+    if (travelZ) {
+      const z = f.z0 + u * TILE;
+      const ym = (heightAt(f, 0, u) + heightAt(f, 1, u)) * 0.5;
+      bMetal.box((f.x0 + f.x1) * 0.5, ym + 0.035, z, TILE * 0.5, 0.045, 0.07, true, false);
+    } else {
+      const x = f.x0 + u * TILE;
+      const ym = (heightAt(f, u, 0) + heightAt(f, u, 1)) * 0.5;
+      bMetal.box(x, ym + 0.035, (f.z0 + f.z1) * 0.5, 0.07, 0.045, TILE * 0.5, true, false);
+    }
   }
 
   // Edge frame on open sides only — a shared edge already has its neighbour's.
@@ -878,6 +903,18 @@ function emitBollards(f: TileFrame, openDir: number): void {
   }
 }
 
+/** True if any of the four diagonal neighbours is also a path — i.e. the tile
+ *  is part of an open square rather than a crossing of two corridors. */
+function hasDiagonal(x: number, z: number): boolean {
+  for (let i = 0; i < 4; i++) {
+    const nx = x + (i & 1 ? 1 : -1);
+    const nz = z + (i & 2 ? 1 : -1);
+    if (nx < 0 || nz < 0 || nx >= GRID_W || nz >= GRID_H) continue;
+    if (tileStyle[nz * GRID_W + nx] >= 0) return true;
+  }
+  return false;
+}
+
 function popcount(m: number): number {
   return ((m >> 0) & 1) + ((m >> 1) & 1) + ((m >> 2) & 1) + ((m >> 3) & 1);
 }
@@ -906,7 +943,6 @@ function buildTile(t: number): void {
     mask: tileMask[t],
     style,
     paint: PAINT[style],
-    seed: t,
   };
 
   const centre = heightAt(f, 0.5, 0.5);
@@ -915,8 +951,8 @@ function buildTile(t: number): void {
   const elevated = gap > 0.28;
 
   if (style === 'gantry') {
+    // No plaza fascia here — the catwalk's own edge beams are its edge.
     emitGrating(f);
-    emitFascia(f, false);
   } else {
     bDeck.panelSize(PANEL_DECK);
     emitDeck(f, bDeck, f.paint.deck, f.paint.rim);
@@ -935,7 +971,11 @@ function buildTile(t: number): void {
   }
   if (style === 'queue') emitRailing(f);
 
-  if (gap > SUPPORT_MIN || style === 'gantry') emitSupport(f, Math.max(gap, 0.6));
+  // Piers every other tile — an 8 m bay, which is what a real walkway gantry
+  // spans. One under every tile is a forest of legs nobody can see past.
+  const bay = ((x + z) & 1) === 0;
+  const wantsPier = style === 'gantry' ? bay : gap > SUPPORT_MIN && (bay || gap > 2);
+  if (wantsPier) emitSupport(f, Math.max(gap, 0.7));
 
   if (popcount(f.mask) === 1) {
     for (let d = 0; d < 4; d++) {
@@ -1099,13 +1139,25 @@ export class PathSystem implements System {
     deckMat.vertexColors = true;
     deckMat.envMap = null;
     deckMat.envMapIntensity = 0.75;
+    // The plaza pack authors a deep grout groove in albedo, AO *and* normal.
+    // At terrain scale that reads as texture; at 1.75 m plates underfoot the
+    // three stack into black grid lines, so the seams are pulled back to a
+    // soft grey and the walkway stops looking like tiled bathroom floor.
+    deckMat.aoMapIntensity = 0.45;
+    deckMat.normalScale.set(0.55, 0.55);
 
     const metalMat = (getMaterial('gantry') as THREE.MeshStandardMaterial).clone();
     metalMat.name = 'path.metal';
     metalMat.color = new THREE.Color(0xffffff);
     metalMat.vertexColors = true;
     metalMat.envMap = null;
-    metalMat.envMapIntensity = 1.05;
+    metalMat.envMapIntensity = 1.15;
+    // The library gantry metal sits at 0.75 metalness, which on an airless
+    // moon means every strut in shadow returns pure black — correct, and
+    // unreadable. Half-metal keeps the sheen and lets the violet ambient
+    // actually land on the structure.
+    metalMat.metalness = 0.45;
+    metalMat.roughness = 0.4;
 
     const glowMat = new THREE.MeshStandardMaterial({
       color: 0x11202c,
@@ -1263,9 +1315,11 @@ export class PathSystem implements System {
         this._s.set(s, s, s);
         this._m.compose(this._v, this._q, this._s);
         mesh.setMatrixAt(n, this._m);
-        // Wrappers and cups: custard, mint and rocket red, grimed down.
+        // Wrappers and cups: custard, mint and rocket red — but pulled well
+        // down in saturation and value, or the walkway looks like confetti.
         const tint = hr < 0.4 ? 0xffd166 : hr < 0.72 ? 0x4ff0c1 : 0xff3b57;
-        this._c.setHex(tint, THREE.SRGBColorSpace).multiplyScalar(0.55 + hx * 0.35);
+        this._c.setHex(tint, THREE.SRGBColorSpace).lerp(GREY_PAPER, 0.45);
+        this._c.multiplyScalar(0.5 + hx * 0.3);
         mesh.setColorAt(n, this._c);
         n++;
       }
@@ -1301,7 +1355,9 @@ export class PathSystem implements System {
       const sun = sunAboveHorizon(ctx.state.clock.dayFraction);
       const night = 1 - Math.min(1, Math.max(0, sun * 2.2));
       const pulse = 0.94 + 0.06 * Math.sin(ctx.state.renderTime * 1.1);
-      this.glowMat.emissiveIntensity = (0.5 + night * 3.0) * pulse;
+      // Bloom multiplies this hard along a continuous strip: past ~1.8 the
+      // promenade stops being lit paving and becomes a runway.
+      this.glowMat.emissiveIntensity = (0.3 + night * 1.05) * pulse;
     }
   }
 
