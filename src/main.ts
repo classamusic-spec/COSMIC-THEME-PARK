@@ -3,6 +3,7 @@ import * as THREE from 'three';
 import { bus } from '@/core/events';
 import { advanceClock } from '@/core/clock';
 import { state } from '@/core/store';
+import { QUALITY_PRESETS } from '@/core/types';
 import { SystemRegistry, type GameContext } from '@/core/system';
 
 import { createRenderer } from '@/engine/Renderer';
@@ -162,6 +163,11 @@ class App {
     this.frameCount += 1;
   };
 
+  /** Advance simulation systems only — no per-frame update, no render. */
+  tickOnly(dt: number): void {
+    this.registry.tick(dt, this.ctx);
+  }
+
   get frames(): number {
     return this.frameCount;
   }
@@ -193,6 +199,26 @@ function exposeDebugHandle(app: App): void {
     },
     setTimeOfDay(f: number) {
       state.clock.dayFraction = Math.max(0, Math.min(0.9999, f));
+    },
+    /**
+     * Run the simulation forward without rendering.
+     *
+     * The render loop clamps dt to 0.1s to survive tab-outs, which means a
+     * slow renderer starves the simulation — under software rasterisation the
+     * park would need hours of wall-clock to fill with guests. Capture and
+     * tests use this to reach a settled park in a few seconds.
+     */
+    warmSim(gameSeconds: number): number {
+      const steps = Math.min(20_000, Math.max(0, Math.floor(gameSeconds / SIM_STEP)));
+      for (let i = 0; i < steps; i++) {
+        advanceClock(state, SIM_STEP);
+        app.tickOnly(SIM_STEP);
+      }
+      return state.guests.size;
+    },
+    setQuality(preset: 'low' | 'medium' | 'high' | 'ultra') {
+      state.quality = { ...QUALITY_PRESETS[preset] };
+      bus.emit('quality:changed', { preset });
     },
     focus(x: number, y: number, z: number, distance = 60) {
       bus.emit('camera:focus', { pos: { x, y, z }, distance });

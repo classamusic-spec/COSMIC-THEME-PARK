@@ -30,6 +30,13 @@ const WIDTH = parseInt(arg('width', '1600'), 10);
 const HEIGHT = parseInt(arg('height', '900'), 10);
 const PORT = parseInt(arg('port', String(5300 + (process.pid % 400))), 10);
 const SETTLE = parseInt(arg('settle', '2600'), 10);
+/** In-game seconds to fast-forward before capturing, so the park is populated. */
+const WARM = parseInt(arg('warm', '900'), 10);
+/**
+ * A single 1600x900 frame costs ~15s under SwiftShader with the full post
+ * chain, so the default 30s screenshot timeout is far too tight.
+ */
+const SHOT_TIMEOUT = parseInt(arg('shotTimeout', '180000'), 10);
 
 /**
  * Vantage points. Each entry drives the debug handle, waits, then captures.
@@ -159,8 +166,17 @@ async function main() {
   try {
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60_000 });
     await page.waitForFunction(() => !!window.__COSMIC, null, { timeout: 60_000 });
-    await page.waitForFunction(() => window.__COSMIC.ready, null, { timeout: 60_000 });
-    // Let the sim populate the park with guests before we photograph it.
+    await page.waitForFunction(() => window.__COSMIC.ready, null, { timeout: 120_000 });
+
+    // Fill the park before photographing it. Rendering is software-rasterised
+    // here (~0.4 fps at this resolution), and the render loop clamps dt to
+    // 0.1s, so waiting on wall-clock would advance the simulation by seconds
+    // per minute. warmSim runs the sim systems directly instead.
+    const warmed = await page.evaluate(
+      (secs) => window.__COSMIC.warmSim(secs),
+      WARM,
+    );
+    process.stdout.write(`warmed ${WARM}s of sim -> ${warmed} guests\n`);
     await page.waitForTimeout(SETTLE);
 
     for (const name of requested) {
@@ -192,7 +208,7 @@ async function main() {
       await page.waitForTimeout(1500);
 
       const file = join(OUT, TAG ? `${TAG}-${name}.png` : `${name}.png`);
-      await page.screenshot({ path: file });
+      await page.screenshot({ path: file, timeout: SHOT_TIMEOUT });
       report.shots.push({ name, file, desc: SHOTS[name].desc });
       process.stdout.write(`captured ${file}\n`);
     }
