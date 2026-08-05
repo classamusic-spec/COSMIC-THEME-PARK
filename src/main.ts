@@ -24,6 +24,7 @@ import { CrowdRenderSystem } from '@/render/CrowdRenderer';
 import { BuildSystem } from '@/build/BuildController';
 import { CoasterSystem } from '@/build/Coaster';
 
+import { BeautySystem } from '@/sim/Beauty';
 import { PathfindingSystem } from '@/sim/Pathfinding';
 import { RideSystem } from '@/sim/Rides';
 import { GuestSystem } from '@/sim/Guests';
@@ -83,6 +84,9 @@ class App {
       .add(new TerrainSystem())
       .add(new PathSystem())
       .add(new WeatherSystem())
+      // Beauty must refresh before the systems that sample it: ride ratings,
+      // park rating and guest mood all read state.beauty in their own tick.
+      .add(new BeautySystem())
       .add(new PathfindingSystem())
       .add(new RideSystem())
       .add(new GuestSystem())
