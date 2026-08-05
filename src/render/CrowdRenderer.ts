@@ -61,8 +61,10 @@ import { getEnvironment, getMaterial } from '@/assets/Materials';
 import { hash2 } from '@/core/rng';
 import { state } from '@/core/store';
 import type { GameContext, System } from '@/core/system';
-import type { Guest, Staff, StaffRole } from '@/core/types';
+import { GRID_W, GRID_H, TILE_SIZE, type Guest, type Staff, type StaffRole } from '@/core/types';
 import { GUEST_SUIT_COLORS, GUEST_VISOR_COLORS, STAFF_COLORS } from '@/sim/Flavour';
+import { isPathTile, pathVisualHeightWorld } from '@/world/Paths';
+import { terrainHeightAt } from '@/world/Terrain';
 
 // ---------------------------------------------------------------------------
 // Proportions — authored in metres for a 1.7 m adult, scaled by `look.scale`
@@ -73,9 +75,21 @@ import { GUEST_SUIT_COLORS, GUEST_VISOR_COLORS, STAFF_COLORS } from '@/sim/Flavo
 
 const HIP_Y = 0.62;          // pelvis pivot; everything hangs off this
 const LEG_LEN = 0.62;        // hip -> sole at rest
-const HIP_X = 0.108;
+/**
+ * Half the stance width. This and `SHOULDER_X` are the two numbers that decide
+ * whether the character reads as a person or as a pill, and both were too small:
+ * at a 0.108 hip the two 0.09-radius legs left a 30 mm slot between them, which
+ * closes to nothing under any anti-aliasing and photographs as one column. The
+ * silhouette has to carry the limbs — nothing else in the shading model will.
+ */
+const HIP_X = 0.128;
 const SHOULDER_Y = 1.045;
-const SHOULDER_X = 0.208;
+/**
+ * Arms hang from here. It must exceed the torso radius at shoulder height
+ * (~0.19 after the chest taper below) or the whole arm sits *inside* the body
+ * and the character loses its arms entirely at every distance.
+ */
+const SHOULDER_X = 0.238;
 const NECK_Y = 1.30;         // helmet pivot
 const HELMET_R = 0.255;
 
@@ -87,8 +101,19 @@ const NECK_LOCAL_Y = NECK_Y - HIP_Y;
 // LOD + budget
 // ---------------------------------------------------------------------------
 
-const LOD_NEAR = 60;
-const LOD_MID = 140;
+/**
+ * Tier ranges, in metres from the camera.
+ *
+ * These are set against how the game is actually framed, not against a guess.
+ * The rig's default gameplay distance puts the camera 90-160 m from the crowd
+ * and its scripted hero framing further still, so a 140 m mid/far boundary
+ * dropped essentially the whole park into the cheapest tier at the distances a
+ * player spends all their time at. 210 m keeps the limbed mid form running
+ * across normal play; the far tier now only takes over past the point where a
+ * guest is a couple of pixels tall.
+ */
+const LOD_NEAR = 62;
+const LOD_MID = 210;
 /** Hysteresis so a character on a boundary does not strobe between tiers. */
 const LOD_HYST = 7;
 /**
@@ -138,6 +163,36 @@ function angleDelta(a: number, b: number): number {
   while (d < -Math.PI) d += TAU;
   return d;
 }
+
+/**
+ * Height of the surface the character is actually standing on.
+ *
+ * The simulation writes `pos.y` from the same rule, but only at the moments it
+ * moves a character. A guest who is standing still — queueing, browsing a shop,
+ * waiting out a thought — keeps whatever height they had when they stopped, so
+ * anything that changes the ground underneath them (a path laid, a walkway
+ * restyled to a different deck lift, terrain edited) leaves them floating or
+ * shin-deep until they next take a step. Resampling here costs one bilinear
+ * lookup per visible character and makes that entire class of bug impossible.
+ *
+ * `pathVisualHeightWorld` is the bilinear form of `pathVisualHeight`: sampling
+ * the tile centre would step the feet at every tile boundary, which is very
+ * visible on a guest walking a sloped deck.
+ */
+function groundHeightAt(wx: number, wz: number): number {
+  const tx = Math.floor(wx / TILE_SIZE + GRID_W / 2);
+  const tz = Math.floor(wz / TILE_SIZE + GRID_H / 2);
+  if (tx < 0 || tz < 0 || tx >= GRID_W || tz >= GRID_H) return terrainHeightAt(wx, wz);
+  return isPathTile(tx, tz) ? pathVisualHeightWorld(wx, wz) : terrainHeightAt(wx, wz);
+}
+
+/**
+ * How far the render height may disagree with the simulation's before we defer
+ * to the simulation. A guest riding a coaster car or standing on a raised ride
+ * platform is legitimately metres off the ground, and yanking them down to the
+ * regolith would be a far worse bug than the float this fixes.
+ */
+const GROUND_SNAP_LIMIT = 1.2;
 
 // ---------------------------------------------------------------------------
 // Geometry authoring helpers
@@ -230,15 +285,20 @@ function buildBody(): THREE.BufferGeometry {
 
   // The underside is a dome, not a flat disc: the suit has to end above the hip
   // joint with a rounded hem, or the legs read as sticks pushed into a barrel.
+  // Pear, not barrel. The belly stays wide (that is the friendly read) but the
+  // chest pulls in to ~0.19 so the arms hanging at SHOULDER_X clear the
+  // silhouette with daylight between hand and hip. A torso that stays 0.22 all
+  // the way to the collar swallows its own arms, which is exactly what the
+  // previous profile did.
   const profile = [
-    new THREE.Vector2(0.048, 0.598),
-    new THREE.Vector2(0.152, 0.612),
-    new THREE.Vector2(0.216, 0.658),
-    new THREE.Vector2(0.240, 0.760),
-    new THREE.Vector2(0.233, 0.900),
-    new THREE.Vector2(0.221, 1.020),
-    new THREE.Vector2(0.209, 1.095),
-    new THREE.Vector2(0.148, 1.160),
+    new THREE.Vector2(0.050, 0.590),
+    new THREE.Vector2(0.172, 0.606),
+    new THREE.Vector2(0.222, 0.652),
+    new THREE.Vector2(0.240, 0.752),   // belly, widest point
+    new THREE.Vector2(0.226, 0.880),
+    new THREE.Vector2(0.196, 1.010),   // chest, pulled in for the arms
+    new THREE.Vector2(0.180, 1.090),
+    new THREE.Vector2(0.140, 1.152),
     new THREE.Vector2(0.040, 1.192),
   ];
   parts.push(stamp(new THREE.LatheGeometry(profile, 13), M_SUIT, 5));
@@ -246,48 +306,58 @@ function buildBody(): THREE.BufferGeometry {
   // Belt — a strong horizontal accent band right where the eye reads the waist.
   // It has to hug the torso: a torus standing proud of the lathe reads as a
   // hoop the character is holding, not as clothing.
-  const belt = new THREE.TorusGeometry(0.216, 0.019, 3, 14);
+  // Sat at 0.712 it was down on the hips, which on a pear-shaped body reads as
+  // underwear rather than a waistband. On the belly's widest ring it reads as
+  // a belt.
+  const belt = new THREE.TorusGeometry(0.238, 0.021, 3, 14);
   belt.rotateX(Math.PI / 2);
-  belt.translate(0, 0.712, 0);
+  belt.translate(0, 0.775, 0);
   parts.push(stamp(belt, M_ACCENT, 3));
 
   // Shoulder pads. They sit *over* the arm pivot so the joint never shows a
-  // gap between a swinging limb and the torso it hangs from.
+  // gap between a swinging limb and the torso it hangs from — and now that the
+  // shoulder is outboard of the chest, the pad is what bridges the two.
   for (const sx of [-1, 1]) {
     const pad = sphere(1, 7, 5);
-    pad.scale(0.098, 0.084, 0.098);
-    pad.translate(sx * SHOULDER_X, SHOULDER_Y + 0.012, 0);
+    pad.scale(0.112, 0.092, 0.108);
+    pad.translate(sx * SHOULDER_X, SHOULDER_Y + 0.014, 0);
     parts.push(stamp(pad, M_ACCENT, 3));
   }
 
-  // Collar ring under the helmet.
-  const collar = new THREE.CylinderGeometry(0.118, 0.142, 0.055, 11, 1, true);
-  collar.translate(0, 1.205, 0);
-  parts.push(stamp(collar, M_WHITE, 3));
+  // Neck ring. Dark on purpose: helmet, collar and suit were all pale, so the
+  // dome fused into the shoulders and the character read as a snowman. One
+  // dark band at the neck is the cheapest way to buy a head. It sits below
+  // y = NECK_Y + 0.12 - HELMET_R = 1.165 so it never intersects the dome.
+  // It has to stand *proud* of the lathe to be a ring at all: the torso is
+  // ~0.157 wide here, so a 0.132 collar was simply buried inside the suit.
+  const collar = new THREE.CylinderGeometry(0.150, 0.180, 0.078, 12, 1, true);
+  collar.translate(0, 1.122, 0);
+  parts.push(stamp(collar, M_DARK, 3));
 
-  // Life-support pack, rounded so it never reads as a glued-on box.
+  // Life-support pack, rounded so it never reads as a glued-on box. Pushed
+  // further proud of the back than before — at street level the pack is most of
+  // what tells you which way a guest is facing.
   const pack = sphere(1, 8, 6);
-  pack.scale(0.163, 0.205, 0.104);
-  pack.translate(0, 0.935, -0.232);
+  pack.scale(0.175, 0.222, 0.126);
+  pack.translate(0, 0.935, -0.245);
   parts.push(stamp(pack, M_PACK, 4));
 
-  // Pack trim + blinking status LED.
-  const trim = new THREE.TorusGeometry(0.108, 0.014, 3, 12);
-  trim.translate(0, 1.005, -0.318);
+  // Pack trim + blinking status LED. An open cylinder rather than a torus:
+  // same read at a third of the triangles, and the crowd budget is tight.
+  const trim = new THREE.CylinderGeometry(0.112, 0.112, 0.030, 12, 1, true);
+  trim.rotateX(Math.PI / 2);
+  trim.translate(0, 1.005, -0.330);
   parts.push(stamp(trim, M_ACCENT, 2));
-  const led = sphere(0.026, 4, 3);
-  led.translate(0.072, 0.862, -0.318);
+  const led = sphere(0.030, 4, 3);
+  led.translate(0.078, 0.858, -0.330);
   parts.push(stamp(led, M_LED, 1));
 
-  // Chest console: a dark panel with two steady indicator pips.
+  // Chest console. The two indicator pips that used to flank it cost 48
+  // triangles a guest and were sub-pixel past about four metres; the panel
+  // alone carries the read.
   const panel = new THREE.BoxGeometry(0.135, 0.095, 0.035);
-  panel.translate(0, 1.005, 0.198);
+  panel.translate(0, 1.005, 0.180);
   parts.push(stamp(panel, M_DARK, 2));
-  for (const sx of [-1, 1]) {
-    const pip = sphere(0.016, 4, 3);
-    pip.translate(sx * 0.038, 1.005, 0.220);
-    parts.push(stamp(pip, [0, 0, 0.05, 0.34], 1));
-  }
 
   const geo = weld(parts, 'crowd.body');
   geo.translate(0, -HIP_Y, 0);
@@ -297,18 +367,24 @@ function buildBody(): THREE.BufferGeometry {
 /** One leg: tapered limb plus a rounded boot. Origin at the hip, extends -Y. */
 function buildLeg(): THREE.BufferGeometry {
   const parts: THREE.BufferGeometry[] = [];
-  const limb = new THREE.CylinderGeometry(0.092, 0.072, 0.50, 7);
+  // Slimmer than the old 0.092. Paired with the wider HIP_X this opens a ~90 mm
+  // slot between the legs, which is the difference between reading two limbs
+  // and reading one tapered column.
+  const limb = new THREE.CylinderGeometry(0.082, 0.064, 0.50, 7);
   limb.translate(0, -0.25, 0);
   parts.push(stamp(limb, M_SUIT, 4));
 
+  // Boot. Dark, and deliberately oversized front-to-back — chunky boots are
+  // most of what sells the Pixar proportion, and they anchor the character to
+  // the walkway instead of letting it taper away into the deck.
   const boot = sphere(1, 7, 4);
-  boot.scale(0.098, 0.078, 0.135);
-  boot.translate(0, -0.542, 0.030);
+  boot.scale(0.100, 0.084, 0.148);
+  boot.translate(0, -0.540, 0.034);
   parts.push(stamp(boot, M_BOOT, 3));
 
   // Sole flash — a slim accent stripe so the feet read when they lift.
-  const sole = new THREE.BoxGeometry(0.176, 0.024, 0.245);
-  sole.translate(0, -0.606, 0.030);
+  const sole = new THREE.BoxGeometry(0.182, 0.026, 0.255);
+  sole.translate(0, -0.606, 0.034);
   parts.push(stamp(sole, M_ACCENT, 2));
 
   return weld(parts, 'crowd.leg');
@@ -317,20 +393,36 @@ function buildLeg(): THREE.BufferGeometry {
 /** One arm: tapered sleeve plus a mitten glove. Origin at the shoulder, -Y. */
 function buildArm(): THREE.BufferGeometry {
   const parts: THREE.BufferGeometry[] = [];
-  const limb = new THREE.CylinderGeometry(0.088, 0.068, 0.320, 6);
-  limb.translate(0, -0.165, 0);
+  const limb = new THREE.CylinderGeometry(0.080, 0.062, 0.330, 6);
+  limb.translate(0, -0.168, 0);
   parts.push(stamp(limb, M_SUIT, 4));
 
-  const cuff = new THREE.TorusGeometry(0.066, 0.015, 3, 8);
-  cuff.rotateX(Math.PI / 2);
-  cuff.translate(0, -0.322, 0);
+  // Deltoid cap. Two jobs, and it has to live on the *arm* to do either.
+  //
+  // First, the joint: the limb is a cylinder whose flat top face sits right at
+  // the shoulder, and once the arm swings or splays that face turns into view
+  // as a bare elliptical disc — a visibly detached arm. Capping it from the
+  // torso side cannot work, because the body's shoulder pad does not follow the
+  // swing; capping it here does, at every pose.
+  //
+  // Second, the read: arm and torso share the suit colour, so wherever the limb
+  // crosses the body there is no edge for the eye to find. An accent shoulder
+  // is the one mark that separates them.
+  const cap = sphere(1, 7, 4);
+  cap.scale(0.090, 0.082, 0.090);
+  parts.push(stamp(cap, M_ACCENT, 2));
+
+  // Wrist cuff — an open cylinder rather than a torus: the same silhouette for
+  // 14 triangles instead of 48, and there are up to 840 arms on screen.
+  const cuff = new THREE.CylinderGeometry(0.070, 0.070, 0.036, 8, 1, true);
+  cuff.translate(0, -0.328, 0);
   parts.push(stamp(cuff, M_ACCENT, 2));
 
   // Mitten, not a ping-pong ball: wider than it is deep, and tucked up against
   // the cuff so there is no gap for the eye to read as a floating sphere.
   const glove = sphere(1, 6, 4);
-  glove.scale(0.082, 0.076, 0.070);
-  glove.translate(0, -0.374, 0.008);
+  glove.scale(0.088, 0.082, 0.076);
+  glove.translate(0, -0.378, 0.008);
   parts.push(stamp(glove, M_GLOVE, 3));
 
   return weld(parts, 'crowd.arm');
@@ -353,9 +445,17 @@ function buildHelmet(): THREE.BufferGeometry {
   );
 
   // Rim light around the visor aperture — the single strongest read at night.
-  const rim = new THREE.TorusGeometry(0.150, 0.018, 3, 18);
-  rim.scale(1.12, 0.86, 1);
-  rim.translate(0, 0.030, 0.198);
+  // Rim light around the visor aperture, moved down with it. A torus at radius
+  // 0.155 sitting at z = 0.185 lies almost exactly on the 0.255 sphere, so it
+  // hugs the aperture edge instead of hovering off the brow.
+  // Rim light around the visor aperture. Both this and the visor are authored
+  // on an origin-centred sphere (the whole helmet is shifted onto its neck
+  // pivot at the end of this function), so the ellipse is sized from the
+  // aperture's own angles: half-width  R*sin(theta)*sin(phiLen/2) = 0.177,
+  // half-height  R*sin(thetaLen/2) = 0.128, centred at R*cos(theta) = 0.032.
+  const rim = new THREE.TorusGeometry(0.155, 0.019, 3, 14);
+  rim.scale(1.14, 0.83, 1);
+  rim.translate(0, 0.032, 0.185);
   parts.push(stamp(rim, M_RIM, 2));
 
   // Antenna.
@@ -382,11 +482,22 @@ function buildHelmet(): THREE.BufferGeometry {
  * fastest way to make a friendly character look sinister.
  */
 function buildVisor(): THREE.BufferGeometry {
-  const phiLen = 1.42;
+  // The polar range is the whole ballgame and the old one was simply wrong.
+  // `theta` is measured from the top of the sphere, so 0.78 -> 1.58 put the
+  // aperture between 45 deg and the equator: the *upper* half of the dome. That
+  // is a headband worn across the brow, not a face, and it is why every capture
+  // came back with guests in sleep masks.
+  //
+  // A face sits astride the equator. 0.94 -> 1.96 centres the patch at ~83 deg,
+  // just below the widest point of the helmet, which is where a head's eyes
+  // actually are. `phiLen` stays under 90 deg so the aperture stops short of
+  // the temples — wrap it any further and it becomes a band around the head,
+  // which is the fastest way to make a friendly character look sinister.
+  const phiLen = 1.50;
   const geo = new THREE.SphereGeometry(
-    HELMET_R + 0.007, 11, 6,
+    HELMET_R + 0.007, 11, 7,
     Math.PI / 2 - phiLen / 2, phiLen,
-    0.78, 0.80,
+    0.94, 1.02,
   );
   geo.translate(0, 0.12, 0.008);
   stamp(geo, M_SUIT, 1);
@@ -402,27 +513,32 @@ function buildVisor(): THREE.BufferGeometry {
 function buildMid(): THREE.BufferGeometry {
   const parts: THREE.BufferGeometry[] = [];
 
+  // Same pear as the near tier, so crossing LOD_NEAR does not visibly inflate
+  // the guest's chest and swallow their arms.
   const profile = [
-    new THREE.Vector2(0.05, 0.600),
-    new THREE.Vector2(0.220, 0.660),
-    new THREE.Vector2(0.238, 0.800),
-    new THREE.Vector2(0.216, 1.050),
-    new THREE.Vector2(0.120, 1.170),
+    new THREE.Vector2(0.05, 0.596),
+    new THREE.Vector2(0.222, 0.656),
+    new THREE.Vector2(0.240, 0.780),
+    new THREE.Vector2(0.196, 1.040),
+    new THREE.Vector2(0.120, 1.165),
     new THREE.Vector2(0.040, 1.195),
   ];
   parts.push(stamp(new THREE.LatheGeometry(profile, 9), M_SUIT, 4));
 
-  const belt = new THREE.TorusGeometry(0.228, 0.028, 3, 10);
-  belt.rotateX(Math.PI / 2);
-  belt.translate(0, 0.665, 0);
+  // An open cylinder, not a torus: 20 triangles against 60 for a band that is
+  // two pixels tall at this range. Every triangle saved here buys range on
+  // LOD_MID, and range on LOD_MID is what keeps guests from turning into the
+  // far tier while they are still large enough to look at.
+  const belt = new THREE.CylinderGeometry(0.240, 0.240, 0.052, 10, 1, true);
+  belt.translate(0, 0.760, 0);
   parts.push(stamp(belt, M_ACCENT, 2));
 
   const pack = sphere(1, 6, 4);
-  pack.scale(0.16, 0.20, 0.10);
-  pack.translate(0, 0.935, -0.232);
+  pack.scale(0.17, 0.21, 0.12);
+  pack.translate(0, 0.935, -0.242);
   parts.push(stamp(pack, M_PACK, 3));
 
-  const helm = sphere(HELMET_R, 9, 6);
+  const helm = sphere(HELMET_R, 8, 5);
   helm.translate(0, NECK_Y + 0.12, 0.008);
   parts.push(
     stamp(helm, (_x, y) => {
@@ -431,26 +547,34 @@ function buildMid(): THREE.BufferGeometry {
     }, 3),
   );
 
-  const visor = new THREE.SphereGeometry(HELMET_R + 0.007, 8, 4, Math.PI / 2 - 0.71, 1.42, 0.78, 0.80);
+  // Same aperture angles as the near tier (see `buildVisor`), so a guest does
+  // not grow a headband when they cross LOD_NEAR. Faked as a flat grey level
+  // rather than the physical faceplate material so the tier stays one call —
+  // but lifted well off black, because a dark patch at this range is the only
+  // thing on the head and it reads as a hole.
+  const visor = new THREE.SphereGeometry(HELMET_R + 0.007, 8, 5, Math.PI / 2 - 0.75, 1.50, 0.94, 1.02);
   visor.translate(0, NECK_Y + 0.12, 0.008);
-  parts.push(stamp(visor, [0, 0, 0.10, 0], 1));
+  parts.push(stamp(visor, [0, 0, 0.42, 0], 1));
 
   for (const sx of [-1, 1]) {
-    const leg = new THREE.CylinderGeometry(0.09, 0.072, 0.50, 5);
+    const leg = new THREE.CylinderGeometry(0.082, 0.064, 0.50, 5);
     leg.translate(sx * HIP_X, HIP_Y - 0.25, 0);
     parts.push(stamp(leg, M_SUIT, 3));
     const boot = sphere(1, 5, 3);
-    boot.scale(0.10, 0.078, 0.135);
-    boot.translate(sx * HIP_X, HIP_Y - 0.542, 0.03);
+    boot.scale(0.10, 0.082, 0.145);
+    boot.translate(sx * HIP_X, HIP_Y - 0.540, 0.034);
     parts.push(stamp(boot, M_BOOT, 2));
 
-    const arm = new THREE.CylinderGeometry(0.074, 0.058, 0.36, 5);
-    arm.rotateZ(sx * -0.13);
-    arm.translate(sx * (SHOULDER_X + 0.022), SHOULDER_Y - 0.18, 0);
+    // Baked at the same 0.20 splay the near tier rests at, so the arms stand
+    // clear of the body at this distance too — a mid-tier guest with its arms
+    // tucked inside the lathe is exactly the "coloured pill" read.
+    const arm = new THREE.CylinderGeometry(0.072, 0.056, 0.36, 5);
+    arm.rotateZ(sx * -0.20);
+    arm.translate(sx * (SHOULDER_X + 0.026), SHOULDER_Y - 0.18, 0);
     parts.push(stamp(arm, M_SUIT, 3));
     const glove = sphere(1, 5, 3);
-    glove.scale(0.078, 0.086, 0.078);
-    glove.translate(sx * (SHOULDER_X + 0.046), SHOULDER_Y - 0.375, 0.006);
+    glove.scale(0.080, 0.088, 0.080);
+    glove.translate(sx * (SHOULDER_X + 0.098), SHOULDER_Y - 0.372, 0.006);
     parts.push(stamp(glove, M_GLOVE, 2));
   }
 
@@ -464,27 +588,44 @@ function buildMid(): THREE.BufferGeometry {
  * handful of pixels, so all that has to survive is "coloured body, pale head".
  */
 function buildFar(): THREE.BufferGeometry {
-  // Chunky, not tapered. A profile that narrows toward the feet reads as a
-  // traffic cone the moment it loses its limbs, which is exactly the distance
-  // this tier is for.
-  const profile = [
-    new THREE.Vector2(0.05, 0.0),
-    new THREE.Vector2(0.175, 0.09),
-    new THREE.Vector2(0.170, 0.52),
-    new THREE.Vector2(0.240, 0.78),
-    new THREE.Vector2(0.222, 1.08),
-    new THREE.Vector2(0.150, 1.22),
-    new THREE.Vector2(0.250, 1.42),
-    new THREE.Vector2(0.05, 1.665),
-  ];
-  const geo = new THREE.LatheGeometry(profile, 7);
-  stamp(geo, (_x, y) => {
-    const t = clamp((y - 1.20) / 0.06, 0, 1);
-    return [1 - t, 0, t * 0.88, 0];
-  }, 2);
+  // A single lathe of the whole silhouette is the cheapest thing that can be
+  // drawn here, and it was the wrong thing. A body of revolution cannot have a
+  // gap between its legs, so it necessarily comes out as a chess pawn: pinched
+  // neck, bulbous head, skirt to the floor. That pawn is what the park reads as
+  // at any wide framing, and it is the "featureless capsule" complaint.
+  //
+  // Splitting the same triangle budget across a torso, a head and four box
+  // limbs buys the two things that make a shape read as a person from far away
+  // — daylight between the legs, and a shoulder line wider than the neck. It is
+  // 108 triangles against the lathe's 98, and infinitely more legible.
+  const parts: THREE.BufferGeometry[] = [];
+
+  const torso = new THREE.LatheGeometry([
+    new THREE.Vector2(0.06, 0.60),
+    new THREE.Vector2(0.225, 0.70),
+    new THREE.Vector2(0.235, 0.95),
+    new THREE.Vector2(0.07, 1.20),
+  ], 6);
+  parts.push(stamp(torso, M_SUIT, 2));
+
+  const head = sphere(0.235, 6, 3);
+  head.translate(0, 1.40, 0);
+  parts.push(stamp(head, M_WHITE, 2));
+
+  for (const sx of [-1, 1]) {
+    // Boxes, not cylinders: at this range a limb is one or two pixels wide and
+    // the only thing that survives is whether it is there at all.
+    const leg = new THREE.BoxGeometry(0.15, 0.62, 0.17);
+    leg.translate(sx * HIP_X, 0.31, 0.01);
+    parts.push(stamp(leg, M_SUIT, 2));
+
+    const arm = new THREE.BoxGeometry(0.12, 0.38, 0.13);
+    arm.translate(sx * 0.285, 0.86, 0);
+    parts.push(stamp(arm, M_SUIT, 2));
+  }
+
+  const geo = weld(parts, 'crowd.far');
   geo.translate(0, -HIP_Y, 0);
-  geo.name = 'crowd.far';
-  geo.computeBoundingSphere();
   return geo;
 }
 
@@ -651,14 +792,16 @@ function makeVisorMaterial(): THREE.MeshPhysicalMaterial {
   const m = (getMaterial('guestVisor') as THREE.MeshPhysicalMaterial).clone();
   m.name = 'crowd.visorFace';
   m.color = new THREE.Color(0xffffff);
-  m.roughness = 0.075;
-  // Not a pure mirror. At metalness 1 the faceplate has no diffuse term at all,
-  // so it can only show what the sky PMREM happens to hold in the reflected
+  m.roughness = 0.13;
+  // Not a mirror. At metalness 1 the faceplate has no diffuse term at all, so
+  // it can only show what the sky PMREM happens to hold in the reflected
   // direction — and looking down a midway that is the unlit lower hemisphere,
-  // which photographs as a hole cut in the character's head. Leaving a third of
-  // the response diffuse keeps the tint lit by the key light at every angle.
-  m.metalness = 0.66;
-  m.envMapIntensity = 1.8;
+  // which photographs as a hole cut in the character's head. 0.66 was still far
+  // too high: the captures came back with a black slot across every face. At
+  // 0.26 the majority of the response is a diffuse tint the key light can
+  // actually reach, and the coating survives as a sharp highlight on top.
+  m.metalness = 0.26;
+  m.envMapIntensity = 1.5;
   m.onBeforeCompile = (shader) => {
     shader.vertexShader = `
 attribute vec3 aSuit;
@@ -667,9 +810,14 @@ varying vec3 vTintC;
       '#include <begin_vertex>',
       '#include <begin_vertex>\n  vTintC = aSuit;',
     );
-    // The grazing-angle lift is what stops a faceplate photographing as a hole
-    // punched in the head: a real coated visor throws a bright edge wherever it
-    // turns away from the eye, and that edge is the whole read at guest scale.
+    // Two terms, and both are needed. The grazing-angle lift is what stops the
+    // faceplate photographing as a hole punched in the head — a real coated
+    // visor throws a bright edge wherever it turns away from the eye. But
+    // fresnel alone goes to zero exactly where the guest is looking at you, so
+    // a fresnel-only visor is bright at the edges and dead black in the middle,
+    // which is the sleep-mask look the captures showed. The constant floor
+    // keeps the tint alive head-on; it is kept low so the faceplate glows
+    // rather than blooming out.
     shader.fragmentShader = `
 varying vec3 vTintC;
 ` + shader.fragmentShader
@@ -682,7 +830,7 @@ varying vec3 vTintC;
         `#include <emissivemap_fragment>
   {
     float fres = pow( 1.0 - abs( dot( normalize( vNormal ), normalize( vViewPosition ) ) ), 2.4 );
-    totalEmissiveRadiance += vTintC * fres * 1.35;
+    totalEmissiveRadiance += vTintC * ( 0.34 + fres * 0.95 );
   }`,
       );
   };
@@ -797,6 +945,14 @@ interface Actor {
   measured: number;
   /** Smoothed render heading. */
   yaw: number;
+  /**
+   * Constant render-only scatter, in metres, and a resting heading bias in
+   * radians. Together they stop a queue reading as a lattice of identical
+   * markers. Never written back to the simulation.
+   */
+  offX: number;
+  offZ: number;
+  yawBias: number;
   lastX: number;
   lastZ: number;
   /** Head look-around. */
@@ -1198,6 +1354,20 @@ varying float vAlpha;
     const a = this.actorFor(key, src, scale, role);
     a.stamp = this.frame;
 
+    // --- break the lattice --------------------------------------------------
+    // The simulation parks queueing and idle guests on tile centres, so a busy
+    // queue photographs as a perfectly regular grid of characters — the single
+    // strongest "these are markers, not people" cue in the whole frame. A fixed
+    // per-guest offset of a few centimetres, applied here and never written
+    // back, scatters the grid without touching pathfinding, collision or
+    // spacing. It is constant per guest, so nobody drifts or jitters.
+    px += a.offX;
+    pz += a.offZ;
+
+    // --- feet on the deck ---------------------------------------------------
+    const ground = groundHeightAt(px, pz);
+    if (Math.abs(ground - py) < GROUND_SNAP_LIMIT) py = ground;
+
     // --- kinematics (cheap; runs even for culled characters so nobody pops
     //     back into view mid-stride with a frozen pose) ---------------------
     // Speed is *measured*, not read from `guest.speed`: a guest shuffling up a
@@ -1220,10 +1390,15 @@ varying float vAlpha;
     }
     a.speed += (a.measured - a.speed) * (1 - Math.exp(-9 * dt));
 
-    a.yaw += angleDelta(a.yaw, heading) * (1 - Math.exp(-8 * dt));
-
     const stride = clamp(a.speed / 1.55, 0, 1.25);
     const walking = a.speed > 0.16;
+
+    // A walking guest faces where they are going; a stopped one keeps a fixed
+    // personal offset, so a queue is people loosely facing forward rather than
+    // a rank of identically-oriented markers.
+    a.yaw += angleDelta(a.yaw, walking ? heading : heading + a.yawBias)
+      * (1 - Math.exp(-8 * dt));
+
     if (walking) {
       // Low gravity: a slightly lazier cadence than an earthbound walk.
       a.phase += TAU * (0.35 + a.speed * 0.42) * dt;
@@ -1336,7 +1511,9 @@ varying float vAlpha;
       const stretch = clamp((HIP_Y + bob - lift) / (LEG_LEN * cosS), 0.86, 1.14);
 
       _v2.set(side * HIP_X, 0, 0);
-      _e.set(swing, 0, side * 0.02, 'XYZ');
+      // A touch of outward splay: dead-vertical legs read as a pair of pipes,
+      // and the slight A-frame is what makes the stance look planted.
+      _e.set(swing, 0, side * 0.045, 'XYZ');
       _q.setFromEuler(_e);
       _s.set(1, stretch, 1);
       _local.compose(_v2, _q, _s);
@@ -1351,10 +1528,14 @@ varying float vAlpha;
     for (let s = 0; s < 2; s++) {
       const side = s === 0 ? -1 : 1;
       let swing = walking ? -Math.sin(s === 0 ? phase : phase + Math.PI) * swingAmp * 0.72 : 0;
-      let splay = 0.14;
+      // Splay has to be large enough to put visible background between the hand
+      // and the hip. At 0.20 rad the glove clears the belly by ~100 mm; the old
+      // 0.11-0.14 tucked it against the torso, where an arm and a body of the
+      // same suit colour merge into one shape at any distance.
+      let splay = 0.21;
       if (!walking) {
         swing = Math.sin(seedT * 0.7 + s) * 0.06 + (queueing ? fidget * 0.09 : 0);
-        splay = 0.11 + (queueing ? Math.abs(fidget) * 0.04 : 0);
+        splay = 0.20 + (queueing ? Math.abs(fidget) * 0.05 : 0);
       }
       if (watch && s === 1) {
         swing = -1.15;
@@ -1424,9 +1605,15 @@ varying float vAlpha;
     // Lifted well off black: the visor is metal, so this value *is* its
     // reflection tint and a dark one would swallow the sky it should mirror.
     toLinear(visorHex, _col);
-    const vr = clamp(0.26 + _col.r * 4.0, 0, 0.92);
-    const vg = clamp(0.34 + _col.g * 4.0, 0, 0.94);
-    const vb = clamp(0.46 + _col.b * 4.0, 0, 0.98);
+    // The floor matters more than the palette here. The visor faces the camera
+    // on a head that is a third of the character, so whatever value it settles
+    // at is what the guest's *face* is worth — and a floor of 0.26 landed it in
+    // the dark under a low sun, which is the black-rectangle look. Starting the
+    // tint near mid-grey keeps the faceplate coloured and lit at every hour,
+    // and the palette hue still comes through in the top term.
+    const vr = clamp(0.44 + _col.r * 3.0, 0, 0.95);
+    const vg = clamp(0.52 + _col.g * 3.0, 0, 0.96);
+    const vb = clamp(0.62 + _col.b * 3.0, 0, 1.0);
 
     a = {
       key,
@@ -1441,6 +1628,11 @@ varying float vAlpha;
       accT: 0,
       measured: 0,
       yaw: src.heading,
+      // Three independent hashes: a shared one would put the scatter on a
+      // diagonal and simply rotate the lattice rather than dissolve it.
+      offX: (hash2(key, 11, 0x5eed1) - 0.5) * 0.30,
+      offZ: (hash2(key, 23, 0x5eed2) - 0.5) * 0.30,
+      yawBias: (hash2(key, 41, 0x5eed3) - 0.5) * 0.7,
       lastX: src.pos.x,
       lastZ: src.pos.z,
       lookYaw: 0,

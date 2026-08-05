@@ -56,6 +56,7 @@ import {
   pointerDown,
   syncRaycaster,
 } from '@/engine/Input';
+import { seedLunaPrime } from '@/sim/SeedPark';
 import { PATH_STYLE_IDS, pathStyleIndex } from '@/world/Paths';
 import { markTerrainDirty, terrainHeightAt } from '@/world/Terrain';
 
@@ -1089,136 +1090,18 @@ function makeSquareOutline(half: number, thick: number): THREE.BufferGeometry {
 // Scenario seeder
 // ---------------------------------------------------------------------------
 
-interface SeedProp {
-  id: string;
-  x: number;
-  z: number;
-  r?: number;
-}
-
-/** Gate column of the promenade. Tile 48 sits on the terrain's flat corridor. */
-const MID_W = 47;
-const MID_E = 48;
-
 /**
- * The opening park: a lit promenade from the gate, a fountain roundabout, a
- * cross avenue and enough attractions that the first frame a player sees is a
- * working fairground rather than an empty crater.
+ * The opening park.
  *
- * Everything here is placed `free`, and every id it uses is added to
- * `state.unlocked` so the player can extend what they can already see.
+ * The layout itself lives in `@/sim/SeedPark` — it is authored *content*, it
+ * changes for aesthetic reasons rather than mechanical ones, and it has no
+ * business sitting in the middle of the file that owns the placement
+ * invariants. This function is the seam: the build system knows when to seed,
+ * `SeedPark` knows what to seed, and the only thing crossing between them is
+ * the public placement API below.
  */
 export function seedStarterPark(): void {
-  const s = state;
-  if (s.entities.size > 0) return;
-  for (let i = 0; i < s.occupancy.length; i++) {
-    if (s.occupancy[i].kind === 'path') return;
-  }
-
-  const unlock = (id: string): void => {
-    s.unlocked.add(id);
-  };
-
-  const layRect = (x0: number, z0: number, x1: number, z1: number, defId: string): void => {
-    unlock(defId);
-    for (let z = z0; z <= z1; z++) {
-      for (let x = x0; x <= x1; x++) placePath(defId, x, z, { free: true });
-    }
-  };
-
-  const GLOW = 'path-glowstone';
-  const PLAS = 'path-plasteel';
-
-  // Gate approach and the promenade north, two tiles wide.
-  layRect(MID_W, 74, MID_E, GRID_H - 2, GLOW);
-  layRect(MID_W, 30, MID_E, 61, GLOW);
-
-  // The plaza, with a 3x3 hole kept clear for the fountain roundabout — the
-  // promenade splits around it, which is what makes the square read as a
-  // destination rather than a wide bit of corridor.
-  unlock(GLOW);
-  for (let z = 62; z <= 73; z++) {
-    for (let x = 41; x <= 54; x++) {
-      if (x >= 47 && x <= 49 && z >= 66 && z <= 68) continue;
-      placePath(GLOW, x, z, { free: true });
-    }
-  }
-
-  // Cross avenue and two short spurs out to the far attractions.
-  layRect(33, 48, 62, 49, PLAS);
-  layRect(41, 36, 42, 47, PLAS);
-  layRect(53, 36, 54, 47, PLAS);
-
-  // Every attraction below is positioned so at least one footprint edge butts
-  // straight onto walkway — that is what lets `pickAccess` give it a real
-  // queue tile instead of stranding it a few metres off the network.
-  //
-  // The list is deliberately short. Each ride model is worth tens of draw
-  // calls, and the whole-game budget is 400 with the crowd and the HUD still
-  // to pay for; six attractions with three height tiers reads as a park, and
-  // twelve reads as a slideshow.
-  const props: SeedProp[] = [
-    // --- attractions: one per height tier, plus the headline coaster -------
-    { id: 'ride-rocketpups', x: 49, z: 55 },
-    { id: 'ride-lunarcarousel', x: 43, z: 55 },
-    { id: 'ride-observatory', x: 49, z: 41, r: 1 },
-    { id: 'coaster-cometchaser', x: 36, z: 40 },
-
-    // --- shops along the gate approach ------------------------------------
-    { id: 'shop-ionfizz', x: 45, z: 88 },
-    { id: 'shop-burger', x: 49, z: 88 },
-    { id: 'fac-recycler', x: 45, z: 82, r: 1 },
-    { id: 'shop-noodles', x: 45, z: 77 },
-
-    // --- shops and facilities around the plaza -----------------------------
-    { id: 'shop-bazaar', x: 38, z: 66 },
-    { id: 'fac-medbay', x: 39, z: 70 },
-
-    // --- scenery: the plaza dressing ---------------------------------------
-    { id: 'sce-fountain', x: 47, z: 66 },
-    { id: 'sce-crystal', x: 39, z: 72 },
-    { id: 'sce-crystal', x: 55, z: 72 },
-    { id: 'sce-crystal', x: 39, z: 60 },
-    { id: 'sce-crystal', x: 55, z: 60 },
-  ];
-
-  // Lamps, benches and bins down both sides of the midway — the things that
-  // turn a corridor into a promenade once the sun goes down. These are all
-  // instanced per definition, so a hundred lamps cost what one lamp costs;
-  // it is the *variety* of definitions that is expensive, not the count.
-  // Wherever a stall or a ride already stands the placement simply fails and
-  // the dressing skips that bay.
-  for (let z = 30; z <= 93; z += 4) {
-    props.push({ id: 'sce-lamp', x: MID_W - 1, z });
-    props.push({ id: 'sce-lamp', x: MID_E + 1, z });
-  }
-  for (let z = 32; z <= 92; z += 8) {
-    props.push({ id: 'sce-bench', x: MID_W - 1, z: z + 1 });
-    props.push({ id: 'sce-bin', x: MID_E + 1, z: z + 1 });
-  }
-  for (let z = 34; z <= 88; z += 14) {
-    props.push({ id: 'sce-banner', x: MID_W - 1, z: z + 2 });
-    props.push({ id: 'sce-banner', x: MID_E + 1, z: z + 2 });
-  }
-  // Avenue dressing.
-  for (let x = 34; x <= 62; x += 6) {
-    props.push({ id: 'sce-lamp', x, z: 47 });
-    props.push({ id: 'sce-lamp', x, z: 50 });
-  }
-  props.push({ id: 'sce-planter', x: 45, z: 65 });
-  props.push({ id: 'sce-planter', x: 51, z: 69 });
-  props.push({ id: 'sce-planter', x: 45, z: 69 });
-  props.push({ id: 'sce-planter', x: 51, z: 65 });
-
-  let placed = 0;
-  for (const p of props) {
-    unlock(p.id);
-    // Failures are expected and fine: the list is deliberately dense and the
-    // placement rules decide what actually fits.
-    if (placeEntity(p.id, p.x, p.z, p.r ?? 0, { free: true }).ok) placed += 1;
-  }
-
-  console.info(`[build] seeded starter park: ${placed} structures`);
+  seedLunaPrime();
 }
 
 // ---------------------------------------------------------------------------

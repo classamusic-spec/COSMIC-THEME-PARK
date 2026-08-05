@@ -12,7 +12,9 @@
  *                   the sun. Writes to its own target, never swaps.
  *   GTAOPass     -> contact AO with a camera-distance-adaptive world radius,
  *                   over its own half-res normal+depth g-buffer.
- *   UnrealBloom  -> threshold 0.85 / strength 0.55 / radius 0.5
+ *   SoftKneeBloom-> UnrealBloomPass with a real soft-knee, excess-only,
+ *                   source-limited bright-pass in place of three's luminosity
+ *                   gate. threshold 1.15 / strength 0.38 / radius 0.72.
  *   Composite    -> one fragment shader: godray application, radial chromatic
  *                   aberration, camera-rotation motion blur, film grain,
  *                   vignette, S-curve contrast and a violet/amber split-tone.
@@ -90,9 +92,42 @@ const SHARPEN_STRENGTH: Record<QualitySettings['preset'], number> = {
   ultra: 0.75,
 };
 
-const BLOOM_THRESHOLD = 0.85;
-const BLOOM_STRENGTH = 0.55;
-const BLOOM_RADIUS = 0.5;
+/**
+ * Bloom.
+ *
+ * Three's `UnrealBloomPass` bright-pass is a *gate*, not a highpass: once a
+ * pixel's luminance clears the threshold the shader forwards the **whole**
+ * texel into the blur chain. On a park whose practicals are authored at
+ * emissive 1–6 that is catastrophic — a carousel canopy carrying two hundred
+ * bulbs handed the mip chain two hundred texels of linear radiance 15–30, the
+ * five mips stacked them, and the ride came back from the composite as a solid
+ * white disc with no canopy, no horses and no stripes left in it.
+ *
+ * `SoftKneeBloomPass` below replaces that gate with the bright-pass every
+ * modern engine actually uses:
+ *
+ *   1. only the luminance **above** the threshold blooms, so a lamp glows
+ *      *around* itself instead of dumping its entire radiance into the halo;
+ *   2. a quadratic knee under the threshold, so a surface drifting past it
+ *      fades in instead of popping and ringing;
+ *   3. an asymptotic per-pixel limiter, so no single source — and no cluster of
+ *      them — can saturate the chain however hot it is authored.
+ *
+ * With the excess-only extraction in place the threshold can sit above 1.0
+ * (nothing that is merely *lit* blooms any more, only things that emit) and the
+ * strength can come down, while the radius goes up: that trade is what turns a
+ * clipped core into a halo.
+ */
+const BLOOM_THRESHOLD = 1.15;
+const BLOOM_STRENGTH = 0.38;
+const BLOOM_RADIUS = 0.72;
+/** Width of the quadratic knee below the threshold, as a fraction of it. */
+const BLOOM_KNEE = 0.6;
+/**
+ * Asymptotic ceiling, in linear luminance, on what one pixel may contribute to
+ * the blur chain. A bulb at 20 hands over ~3, not 20.
+ */
+const BLOOM_SOURCE_CLAMP = 3.5;
 
 /**
  * AO radius, in world metres, as a fraction of the distance from the camera to
@@ -215,6 +250,45 @@ void main() {
   float glow = exp(-dist * 6.5) * 0.9 + exp(-dist * 1.6) * 0.35;
 
   gl_FragColor = vec4(vec3(vis * glow * uVisible), 1.0);
+}
+`;
+
+/**
+ * Soft-knee bloom bright-pass. Replaces three's luminosity *gate*.
+ *
+ * `excess` is the luminance above the threshold, with a quadratic knee across
+ * the `2 * knee` band centred on it. The colour is scaled by the fraction of
+ * its own luminance that blooms, which keeps hue and saturation exactly as
+ * authored — a magenta sign glows magenta, not pink-toward-white.
+ *
+ * The final term is a Reinhard-shaped limiter: output luminance tends to
+ * `uClamp` as the input grows without bound. That is what stops a canopy of
+ * bulbs from stacking into a featureless disc while still letting one lamp read
+ * as brighter than one window.
+ */
+const BLOOM_HIGHPASS_FRAG = /* glsl */ `
+precision highp float;
+
+uniform sampler2D tDiffuse;
+uniform float luminosityThreshold;
+uniform float uKnee;
+uniform float uClamp;
+
+varying vec2 vUv;
+
+void main() {
+  vec3 c = max(texture2D(tDiffuse, vUv).rgb, vec3(0.0));
+  float l = dot(c, vec3(0.2126, 0.7152, 0.0722));
+
+  float knee = max(luminosityThreshold * uKnee, 1e-4);
+  float soft = clamp(l - luminosityThreshold + knee, 0.0, 2.0 * knee);
+  soft = soft * soft / (4.0 * knee);
+  float excess = max(soft, l - luminosityThreshold);
+
+  vec3 outC = c * (excess / max(l, 1e-4));
+  outC *= uClamp / (uClamp + excess);
+
+  gl_FragColor = vec4(outC, 1.0);
 }
 `;
 
@@ -536,6 +610,48 @@ class ScaledGTAOPass extends GTAOPass {
 }
 
 /**
+ * `UnrealBloomPass` with the bright-pass swapped for `BLOOM_HIGHPASS_FRAG`.
+ *
+ * The base class writes `tDiffuse` and `luminosityThreshold` into
+ * `highPassUniforms` every frame and then renders whatever material is in
+ * `materialHighPassFilter`, so sharing that same uniform object keeps the
+ * replacement in step with `this.threshold` for free. The base `dispose()` does
+ * not free the bright-pass material (it never had a reason to — it owns it and
+ * leaks it), so this class frees both.
+ */
+class SoftKneeBloomPass extends UnrealBloomPass {
+  private readonly softHighPass: THREE.ShaderMaterial;
+
+  constructor(resolution: THREE.Vector2, strength: number, radius: number, threshold: number) {
+    super(resolution, strength, radius, threshold);
+
+    const uniforms = this.highPassUniforms as Record<string, THREE.IUniform>;
+    uniforms.uKnee = { value: BLOOM_KNEE };
+    uniforms.uClamp = { value: BLOOM_SOURCE_CLAMP };
+
+    const material = new THREE.ShaderMaterial({
+      name: 'CosmicBloomHighPass',
+      uniforms,
+      vertexShader: FULLSCREEN_VERT,
+      fragmentShader: BLOOM_HIGHPASS_FRAG,
+      depthTest: false,
+      depthWrite: false,
+      toneMapped: false,
+    });
+
+    const replaced = this.materialHighPassFilter;
+    this.materialHighPassFilter = material;
+    this.softHighPass = material;
+    replaced.dispose();
+  }
+
+  dispose(): void {
+    super.dispose();
+    this.softHighPass.dispose();
+  }
+}
+
+/**
  * Final resolve. Owns the only draw that touches the default framebuffer.
  */
 class ResolvePass extends Pass {
@@ -797,7 +913,7 @@ export class PostFXSystem implements System {
 
     // 4 — bloom
     try {
-      const bloom = new UnrealBloomPass(
+      const bloom = new SoftKneeBloomPass(
         new THREE.Vector2(rw, rh),
         BLOOM_STRENGTH,
         BLOOM_RADIUS,
