@@ -19,8 +19,11 @@
  *                   aberration, camera-rotation motion blur, film grain,
  *                   vignette, S-curve contrast and a violet/amber split-tone.
  *   OutputPass   -> ACES tonemap + sRGB.
- *   SMAAPass     -> antialiasing, *after* the tonemap (the renderer itself is
- *                   created with `antialias: false`).
+ *   SMAAPass     -> spatial antialiasing, *after* the tonemap (the renderer
+ *                   itself is created with `antialias: false`).
+ *   TAAPass      -> two-frame temporal accumulation over a Halton(2,3)
+ *                   sub-pixel jitter, with a neighbourhood clip in place of
+ *                   motion vectors. This is what reconstructs thin geometry.
  *   ResolvePass  -> tent downsample of the supersampled buffer to the back
  *                   buffer + contrast-adaptive sharpening. Last, to screen.
  *
@@ -69,20 +72,75 @@ import { sunAboveHorizon, sunDirection } from '@/world/Sky';
  * to convert that unused headroom into image quality, and unlike MSAA it also
  * antialiases shading, specular and the emissive/bloom transitions the park
  * lives on.
+ *
+ * `high` is 1.5, not 1.3: at 1600x900 that is 2400x1350 = 3.24 M internal
+ * pixels, 2.25 source samples per output pixel. 1.3 gave 1.69, which is under
+ * two — not enough for the ferris-wheel spokes and coaster support lattices
+ * that were breaking into dotted lines, because a spoke that covers 30 % of an
+ * output pixel still covers well under half of every source pixel it touches.
+ * Supersampling alone cannot fix that; it is the *floor* the temporal pass
+ * (see JITTER below) builds on, and the two together give ~4 effective samples
+ * per output pixel on a still camera.
  */
 const RENDER_SCALE: Record<QualitySettings['preset'], number> = {
   low: 1,
   medium: 1,
-  high: 1.3,
-  ultra: 1.5,
+  high: 1.5,
+  ultra: 1.7,
 };
 
 /**
- * Hard ceiling on internal pixels. A 1.5x-DPR 1600x900 window is already
- * 3.24 M device pixels; supersampling that by 1.3 would be 5.5 M and the
- * frame-time budget disappears. The scale is reduced until it fits.
+ * Hard ceiling on internal pixels — the scale above is reduced until the
+ * internal buffer fits under it, so a high-DPR display costs the supersample
+ * rather than the frame.
+ *
+ * 4.2 M admits `high` at 1.5x on a 1600x900 1x window (3.24 M) and `ultra` at
+ * its full 1.7x (4.16 M), while a 1.5x-DPR 1600x900 window — 3.24 M *device*
+ * pixels before any supersampling — is clamped back to about 1.14x.
  */
-const MAX_RENDER_PIXELS = 3_600_000;
+const MAX_RENDER_PIXELS = 4_200_000;
+
+// --- temporal antialiasing ------------------------------------------------
+
+/**
+ * Sub-pixel jitter offsets, in internal pixels, applied to the projection
+ * matrix. Halton(2,3) — a low-discrepancy sequence, so eight consecutive
+ * offsets cover the pixel footprint far more evenly than eight random ones
+ * and the accumulated result converges without clumping.
+ */
+const JITTER: ReadonlyArray<readonly [number, number]> = buildJitter(8);
+
+/**
+ * History weight on the first frame the camera is still — an even blend of the
+ * current frame and the previous one, i.e. the two-frame accumulation.
+ */
+const TAA_FEEDBACK_MIN = 0.5;
+/** Added per additional still frame, so a parked camera keeps converging. */
+const TAA_FEEDBACK_RAMP = 0.1;
+/** Ceiling on the history weight. Above ~0.85 the clip starts losing to lag. */
+const TAA_FEEDBACK_MAX = 0.82;
+/** Per-frame camera motion, in internal pixels, below which nothing has moved. */
+const TAA_STILL_PX = 0.2;
+/** Motion at which the history is dropped entirely (no velocity buffer). */
+const TAA_MOVE_PX = 3.0;
+
+/** Radical-inverse Halton sequence, mapped to [-0.5, 0.5] pixel offsets. */
+function buildJitter(count: number): ReadonlyArray<readonly [number, number]> {
+  const halton = (index: number, base: number): number => {
+    let f = 1;
+    let r = 0;
+    let i = index;
+    while (i > 0) {
+      f /= base;
+      r += f * (i % base);
+      i = Math.floor(i / base);
+    }
+    return r;
+  };
+  const out: Array<readonly [number, number]> = [];
+  for (let i = 1; i <= count; i++) out.push([halton(i, 2) - 0.5, halton(i, 3) - 0.5]);
+  return out;
+}
 
 /** Contrast-adaptive sharpen strength (0 = off), per preset. */
 const SHARPEN_STRENGTH: Record<QualitySettings['preset'], number> = {
@@ -158,11 +216,30 @@ const AO_BLEND = 0.9;
 const CA_PIXELS = 1.3;
 
 const GRAIN_STRENGTH = 0.02;
-const VIGNETTE_STRENGTH = 0.25;
+/**
+ * Corner darkening.
+ *
+ * Measured on the golden-hour hero frame the grade was handed, 85.5 % of
+ * pixels sat below display value 48 and 0.12 % above 200 — a frame with no
+ * highlights left to lose. A quarter-stop vignette on top of that is not
+ * shaping the eye toward a focal point, it is just removing the corners, so
+ * this is backed off to a value that still reads as a lens and not as fog.
+ */
+const VIGNETTE_STRENGTH = 0.15;
 /** Exponent of the pivoted contrast curve. 1.0 = untouched. */
-const CONTRAST_AMOUNT = 1.13;
-/** Tone value the contrast curve rotates around (compressed domain). */
-const CONTRAST_PIVOT = 0.36;
+const CONTRAST_AMOUNT = 1.07;
+/**
+ * Tone value the contrast curve rotates around (compressed domain).
+ *
+ * The curve darkens everything below the pivot and lifts everything above it,
+ * so the pivot has to sit at the scene's actual midpoint or it stops being a
+ * contrast curve and becomes an exposure cut. At 0.36 it sat far above where
+ * this game's frames live — three quarters of the hero shot was below 0.19 —
+ * and the whole park was pushed further into the floor. 0.26 puts the rotation
+ * point inside the distribution: shadows still deepen, but the midtones the
+ * park is built out of hold their exposure instead of being crushed.
+ */
+const CONTRAST_PIVOT = 0.26;
 
 /** Shutter fraction for the rotational motion blur. */
 const MOTION_SHUTTER = 0.45;
@@ -419,6 +496,92 @@ void main() {
 `;
 
 /**
+ * Temporal accumulation.
+ *
+ * SMAA is a morphological filter: it finds an edge in the *finished* image and
+ * re-blends across it. It has no way to recover a ferris-wheel spoke that only
+ * ever covered 30 % of a pixel, because that pixel was never an edge — it was a
+ * single wrong-coloured sample, and on the next frame it was a differently
+ * wrong one. That is what "shimmers into a dotted line" is. The only fix is
+ * more samples, and the cheapest place to get them is time: the projection
+ * matrix is offset by a fraction of a pixel each frame (`JITTER`), so
+ * consecutive frames sample the spoke at different points inside the pixel and
+ * averaging them reconstructs its true coverage.
+ *
+ * There is no velocity buffer. Instead the history is *clipped* to the range of
+ * the current frame's 3x3 neighbourhood before it is blended, which is what
+ * removes the ghost when the content under a pixel changes — a rejected pixel
+ * falls back to the current frame rather than smearing. The CPU side drops the
+ * history weight to zero outright once the camera moves more than a few pixels
+ * a frame, which for this rig only happens during a scripted flight.
+ *
+ * Runs after `OutputPass`/SMAA, on 0..1 display-referred values: the
+ * neighbourhood clip is a perceptual decision and it is meaningless on
+ * unbounded linear radiance, where one bloomed lamp texel would open the box
+ * wide enough to admit any history at all.
+ */
+const TAA_FRAG = /* glsl */ `
+precision highp float;
+
+uniform sampler2D tDiffuse;
+uniform sampler2D tHistory;
+uniform vec2 uTexel;
+uniform float uFeedback;
+
+varying vec2 vUv;
+
+vec3 fetch(vec2 o) {
+  return texture2D(tDiffuse, vUv + o * uTexel).rgb;
+}
+
+void main() {
+  vec3 c = fetch(vec2(0.0));
+
+  if (uFeedback <= 0.001) {
+    gl_FragColor = vec4(c, 1.0);
+    return;
+  }
+
+  vec3 n = fetch(vec2(0.0, -1.0));
+  vec3 s = fetch(vec2(0.0, 1.0));
+  vec3 w = fetch(vec2(-1.0, 0.0));
+  vec3 e = fetch(vec2(1.0, 0.0));
+  vec3 nw = fetch(vec2(-1.0, -1.0));
+  vec3 ne = fetch(vec2(1.0, -1.0));
+  vec3 sw = fetch(vec2(-1.0, 1.0));
+  vec3 se = fetch(vec2(1.0, 1.0));
+
+  // The plus-shaped box and the full 3x3 box, averaged. The 3x3 alone is loose
+  // enough to leave blocky ghosts behind a moving guest; the plus alone is
+  // tight enough to clip away the very sub-pixel detail this pass exists to
+  // reconstruct, because a one-pixel-wide spoke lies on the diagonal as often
+  // as on the axes.
+  vec3 mnC = min(min(min(min(c, n), s), w), e);
+  vec3 mxC = max(max(max(max(c, n), s), w), e);
+  vec3 mn3 = min(min(min(min(mnC, nw), ne), sw), se);
+  vec3 mx3 = max(max(max(max(mxC, nw), ne), sw), se);
+  vec3 mn = 0.5 * (mnC + mn3);
+  vec3 mx = 0.5 * (mxC + mx3);
+
+  vec3 hist = texture2D(tHistory, vUv).rgb;
+
+  // Clip along the ray from the box centre rather than clamping per channel.
+  // A per-channel clamp moves each channel a different distance, so a rejected
+  // pixel comes back a different hue — which on the distant crowd is exactly
+  // the coloured speckle the review called out. Clipping keeps the chroma of
+  // whichever colour survives.
+  vec3 centre = 0.5 * (mx + mn);
+  vec3 extent = max(0.5 * (mx - mn), vec3(1.0 / 255.0));
+  vec3 v = hist - centre;
+  vec3 a = abs(v / extent);
+  float m = max(max(a.x, a.y), a.z);
+  if (m > 1.0) hist = centre + v / m;
+
+  gl_FragColor = vec4(mix(c, hist, uFeedback), 1.0);
+}
+`;
+
+/**
  * Resolve: supersample downsample + contrast-adaptive sharpening.
  *
  * Runs on 0..1 display-referred values, after OutputPass and SMAA. Two jobs:
@@ -652,11 +815,129 @@ class SoftKneeBloomPass extends UnrealBloomPass {
 }
 
 /**
+ * Temporal accumulation pass.
+ *
+ * Owns two history targets and ping-pongs between them, so the blend never
+ * reads the texture it is writing. `needsSwap` is false and neither composer
+ * buffer is touched: the result is published as `output` and picked up by
+ * `ResolvePass`, which avoids the extra full-screen copy that writing back
+ * into the ping-pong would cost.
+ *
+ * The targets are 8-bit. Everything downstream of `OutputPass` is already
+ * sRGB-encoded 0..1 — the same values, in the same encoding, that reach the
+ * back buffer — so a half-float history would spend 26 MB a buffer storing
+ * precision the display cannot show, and the 1/255 floor on the clip extent
+ * below is written against exactly this quantisation.
+ */
+class TAAPass extends Pass {
+  readonly material: THREE.ShaderMaterial;
+  private readonly targets: [THREE.WebGLRenderTarget, THREE.WebGLRenderTarget];
+  private readonly quad: FullScreenQuad;
+  /** Index of the target holding the most recent result. */
+  private index = 0;
+  /** False until a first frame has been written, and after any resize. */
+  private valid = false;
+
+  constructor(width: number, height: number) {
+    super();
+    this.needsSwap = false;
+
+    const make = (i: number): THREE.WebGLRenderTarget => {
+      const rt = new THREE.WebGLRenderTarget(width, height, {
+        type: THREE.UnsignedByteType,
+        format: THREE.RGBAFormat,
+        depthBuffer: false,
+        stencilBuffer: false,
+        minFilter: THREE.LinearFilter,
+        magFilter: THREE.LinearFilter,
+      });
+      rt.texture.name = `postfx.taa${i}`;
+      return rt;
+    };
+    this.targets = [make(0), make(1)];
+
+    this.material = new THREE.ShaderMaterial({
+      name: 'CosmicTAA',
+      uniforms: {
+        tDiffuse: { value: null },
+        tHistory: { value: null },
+        uTexel: { value: new THREE.Vector2(1 / width, 1 / height) },
+        uFeedback: { value: 0 },
+      },
+      vertexShader: FULLSCREEN_VERT,
+      fragmentShader: TAA_FRAG,
+      depthTest: false,
+      depthWrite: false,
+      toneMapped: false,
+    });
+    this.quad = new FullScreenQuad(this.material);
+  }
+
+  /** Texture carrying the accumulated frame. Valid after `render`. */
+  get output(): THREE.Texture {
+    return this.targets[this.index].texture;
+  }
+
+  /** History weight for the next frame; 0 discards it. */
+  set feedback(v: number) {
+    this.material.uniforms.uFeedback.value = this.valid ? v : 0;
+  }
+
+  /** Notified with the accumulated texture each time a frame is written. */
+  onOutput: ((texture: THREE.Texture) => void) | null = null;
+
+  /** Throws the history away — after a resize, or a camera teleport. */
+  invalidate(): void {
+    this.valid = false;
+    this.material.uniforms.uFeedback.value = 0;
+  }
+
+  setSize(width: number, height: number): void {
+    this.targets[0].setSize(width, height);
+    this.targets[1].setSize(width, height);
+    (this.material.uniforms.uTexel.value as THREE.Vector2).set(1 / width, 1 / height);
+    this.invalidate();
+  }
+
+  render(
+    renderer: THREE.WebGLRenderer,
+    _writeBuffer: THREE.WebGLRenderTarget,
+    readBuffer: THREE.WebGLRenderTarget,
+  ): void {
+    const next = 1 - this.index;
+    this.material.uniforms.tDiffuse.value = readBuffer.texture;
+    this.material.uniforms.tHistory.value = this.targets[this.index].texture;
+
+    const prev = renderer.getRenderTarget();
+    renderer.setRenderTarget(this.targets[next]);
+    this.quad.render(renderer);
+    renderer.setRenderTarget(prev);
+
+    this.index = next;
+    this.valid = true;
+    this.onOutput?.(this.targets[next].texture);
+  }
+
+  dispose(): void {
+    this.targets[0].dispose();
+    this.targets[1].dispose();
+    this.material.dispose();
+    this.quad.dispose();
+  }
+}
+
+/**
  * Final resolve. Owns the only draw that touches the default framebuffer.
  */
 class ResolvePass extends Pass {
   readonly material: THREE.ShaderMaterial;
   private readonly quad: FullScreenQuad;
+  /**
+   * When set, this is sampled instead of the composer's read buffer. TAA
+   * publishes its accumulation target through it, since that pass deliberately
+   * stays outside the ping-pong.
+   */
+  source: THREE.Texture | null = null;
 
   constructor(outWidth: number, outHeight: number) {
     super();
@@ -687,7 +968,7 @@ class ResolvePass extends Pass {
     writeBuffer: THREE.WebGLRenderTarget,
     readBuffer: THREE.WebGLRenderTarget,
   ): void {
-    this.material.uniforms.tDiffuse.value = readBuffer.texture;
+    this.material.uniforms.tDiffuse.value = this.source ?? readBuffer.texture;
     renderer.setRenderTarget(this.renderToScreen ? null : writeBuffer);
     this.quad.render(renderer);
   }
@@ -741,6 +1022,7 @@ export class PostFXSystem implements System {
   private bloomPass: UnrealBloomPass | null = null;
   private compositePass: ShaderPass | null = null;
   private smaaPass: SMAAPass | null = null;
+  private taaPass: TAAPass | null = null;
   private outputPass: OutputPass | null = null;
   private resolvePass: ResolvePass | null = null;
 
@@ -768,6 +1050,19 @@ export class PostFXSystem implements System {
   private prevRotValid = false;
   private readonly godrayLow = new THREE.Color().setHex(GODRAY_LOW_HEX, THREE.SRGBColorSpace);
   private readonly godrayHigh = new THREE.Color().setHex(GODRAY_HIGH_HEX, THREE.SRGBColorSpace);
+
+  // TAA scratch / state — also never allocated per frame.
+  private readonly baseProj = new THREE.Matrix4();
+  private readonly baseProjInv = new THREE.Matrix4();
+  private readonly prevCamPos = new THREE.Vector3();
+  private readonly prevForward = new THREE.Vector3();
+  private readonly tmpVec = new THREE.Vector3();
+  private jitterIndex = 0;
+  private jitterActive = false;
+  private prevCamValid = false;
+  private stillFrames = 0;
+  /** Distance from the camera to the ground it is framing, this frame. */
+  private frameViewDist = 60;
 
   // -------------------------------------------------------------------------
 
@@ -986,7 +1281,29 @@ export class PostFXSystem implements System {
       this.smaaPass = null;
     }
 
-    // 8 — resolve to the back buffer, last and only.
+    // 8 — temporal accumulation, on the antialiased display-referred image.
+    //
+    // After SMAA rather than before it: the two are complementary — SMAA
+    // reshapes the edges it can find in one frame, TAA supplies the extra
+    // samples for the sub-pixel geometry it cannot — and running the temporal
+    // stage second means it also stabilises SMAA's own blend weights, which
+    // otherwise flip frame to frame on a shimmering spoke.
+    try {
+      const taa = new TAAPass(rw, rh);
+      // The accumulation ping-pongs, so which texture carries the frame is only
+      // known once it has been written. Handing it straight to the resolve as
+      // it lands keeps that detail inside the pass. Allocated once, here.
+      taa.onOutput = (tex) => {
+        if (this.resolvePass) this.resolvePass.source = tex;
+      };
+      this.taaPass = taa;
+      composer.addPass(taa);
+    } catch (err) {
+      warnOnce('TAAPass', err);
+      this.taaPass = null;
+    }
+
+    // 9 — resolve to the back buffer, last and only.
     const resolve = new ResolvePass(this.width, this.height);
     resolve.material.uniforms.uResolve.value = this.supersample > 1.001 ? 1 : 0;
     resolve.material.uniforms.uSharpen.value = SHARPEN_STRENGTH[this.ctx.state.quality.preset] ?? 0;
@@ -1018,6 +1335,8 @@ export class PostFXSystem implements System {
       renderer.setRenderTarget(null);
       renderer.render(scene, camera);
       this.prevRotValid = false;
+      this.prevCamValid = false;
+      this.taaPass?.invalidate();
       return;
     }
 
@@ -1028,15 +1347,118 @@ export class PostFXSystem implements System {
       this.resolvePass.material.uniforms.uSharpen.value = SHARPEN_STRENGTH[q.preset] ?? 0;
     }
 
+    this.frameViewDist = this.viewDistance(ctx);
+
     this.updateSun(ctx);
     this.updateAO(ctx);
     this.updateComposite(dt, ctx);
+    this.updateTAA(ctx);
 
     // Pin the ping-pong so the scene always lands in renderTarget2 — the one
     // carrying the depth texture — whatever combination of passes is enabled.
     this.composer.readBuffer = this.composer.renderTarget2;
     this.composer.writeBuffer = this.composer.renderTarget1;
-    this.composer.render(dt);
+    // Nothing published this frame yet; the TAA pass fills it back in as it
+    // writes, so a frame where that pass is missing falls back to the buffer.
+    if (this.resolvePass) this.resolvePass.source = null;
+
+    this.applyJitter(camera);
+    try {
+      this.composer.render(dt);
+    } finally {
+      // Restore before anything else can read it: `CameraRig` only rebuilds the
+      // projection when near/far/aspect change, so a jitter left behind would
+      // accumulate frame on frame into a real, growing frustum offset.
+      this.clearJitter(camera);
+    }
+  }
+
+  /**
+   * Distance from the camera to the ground it is framing — where its forward
+   * ray meets y = 0, clamped. For a tycoon rig that is where most of the frame
+   * actually sits, and both the AO radius and the TAA motion estimate are
+   * scaled by it.
+   */
+  private viewDistance(ctx: GameContext): number {
+    const cam = ctx.camera;
+    cam.getWorldDirection(this.camForward);
+    let dist = 60;
+    if (this.camForward.y < -0.05 && cam.position.y > 0) {
+      dist = -cam.position.y / this.camForward.y;
+    }
+    return THREE.MathUtils.clamp(dist, 4, 600);
+  }
+
+  /**
+   * Chooses the history weight, and advances the jitter.
+   *
+   * With no velocity buffer the only defence against smear on a moving camera
+   * is to stop trusting the history, so the weight is driven by an estimate of
+   * how far the frame moved in *pixels* — rotation times the focal length in
+   * pixels, plus translation over the framing distance. A parked camera then
+   * keeps converging past the two-frame blend, because every extra still frame
+   * is another Halton sample of the same image and there is nothing for the
+   * clip to reject.
+   */
+  private updateTAA(ctx: GameContext): void {
+    const taa = this.taaPass;
+    if (!taa) return;
+
+    const cam = ctx.camera;
+    // camForward is this frame's, set by viewDistance() just above.
+    const focalPx = this.renderHeight / (2 * Math.tan((cam.fov * Math.PI) / 360));
+
+    let motionPx = Number.POSITIVE_INFINITY;
+    if (this.prevCamValid) {
+      const cos = THREE.MathUtils.clamp(this.camForward.dot(this.prevForward), -1, 1);
+      const swing = Math.acos(cos);
+      const move = this.tmpVec.copy(cam.position).sub(this.prevCamPos).length();
+      motionPx = (swing + move / Math.max(this.frameViewDist, 1)) * focalPx;
+    }
+    this.prevForward.copy(this.camForward);
+    this.prevCamPos.copy(cam.position);
+    this.prevCamValid = true;
+
+    if (motionPx > TAA_STILL_PX) this.stillFrames = 0;
+    else this.stillFrames = Math.min(this.stillFrames + 1, 16);
+
+    const steady = Math.min(
+      TAA_FEEDBACK_MIN + this.stillFrames * TAA_FEEDBACK_RAMP,
+      TAA_FEEDBACK_MAX,
+    );
+    const moving = THREE.MathUtils.smoothstep(motionPx, TAA_STILL_PX, TAA_MOVE_PX);
+    taa.feedback = steady * (1 - moving);
+  }
+
+  /**
+   * Offsets the projection by a sub-pixel amount, in *internal* pixels.
+   *
+   * Adding to elements 8 and 9 shears the frustum, which for a perspective
+   * matrix is a pure NDC translation of the projected result — the near/far
+   * planes, the FOV and the depth distribution are all untouched, so nothing
+   * downstream (GTAO's g-buffer, the shadow map, culling) sees anything but a
+   * camera that moved a third of a pixel.
+   */
+  private applyJitter(camera: THREE.PerspectiveCamera): void {
+    if (!this.taaPass) return;
+    const [jx, jy] = JITTER[this.jitterIndex];
+    this.jitterIndex = (this.jitterIndex + 1) % JITTER.length;
+
+    this.baseProj.copy(camera.projectionMatrix);
+    this.baseProjInv.copy(camera.projectionMatrixInverse);
+
+    const e = camera.projectionMatrix.elements;
+    e[8] += (2 * jx) / this.renderWidth;
+    e[9] += (2 * jy) / this.renderHeight;
+    camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+    this.jitterActive = true;
+  }
+
+  private clearJitter(camera: THREE.PerspectiveCamera): void {
+    if (!this.jitterActive) return;
+    camera.projectionMatrix.copy(this.baseProj);
+    camera.projectionMatrixInverse.copy(this.baseProjInv);
+    this.jitterActive = false;
   }
 
   /** Projects the sun and decides how much shaft energy the frame gets. */
@@ -1102,17 +1524,8 @@ export class PostFXSystem implements System {
     const gtao = this.gtaoPass;
     if (!gtao || !gtao.enabled) return;
 
-    const cam = ctx.camera;
-    cam.getWorldDirection(this.camForward);
-    // Above the ground and looking down: solve for t in p.y + t*f.y = 0.
-    let dist = 60;
-    if (this.camForward.y < -0.05 && cam.position.y > 0) {
-      dist = -cam.position.y / this.camForward.y;
-    }
-    dist = THREE.MathUtils.clamp(dist, 4, 600);
-
     const radius = THREE.MathUtils.clamp(
-      dist * AO_RADIUS_PER_METRE,
+      this.frameViewDist * AO_RADIUS_PER_METRE,
       AO_RADIUS_MIN,
       AO_RADIUS_MAX,
     );
@@ -1180,6 +1593,10 @@ export class PostFXSystem implements System {
     this.supersample = ss;
     this.renderWidth = rw;
     this.renderHeight = rh;
+    // Every pixel moved; the accumulated history is meaningless and the motion
+    // estimate below would read the reframing as a still camera.
+    this.stillFrames = 0;
+    this.prevCamValid = false;
 
     const composer = this.composer;
     if (!composer) return;
@@ -1226,8 +1643,15 @@ export class PostFXSystem implements System {
     this.bloomPass?.dispose();
     this.compositePass?.dispose();
     this.smaaPass?.dispose();
+    if (this.taaPass) {
+      this.taaPass.onOutput = null;
+      this.taaPass.dispose();
+    }
     this.outputPass?.dispose();
-    this.resolvePass?.dispose();
+    if (this.resolvePass) {
+      this.resolvePass.source = null;
+      this.resolvePass.dispose();
+    }
 
     if (this.composer) {
       this.composer.renderTarget1.dispose();
@@ -1246,8 +1670,11 @@ export class PostFXSystem implements System {
     this.bloomPass = null;
     this.compositePass = null;
     this.smaaPass = null;
+    this.taaPass = null;
     this.outputPass = null;
     this.resolvePass = null;
+    this.prevCamValid = false;
+    this.stillFrames = 0;
     warned = new Set<string>();
   }
 }

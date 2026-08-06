@@ -2,6 +2,8 @@ import * as THREE from 'three';
 
 import { bus } from '@/core/events';
 import type { GameContext, System } from '@/core/system';
+import type { PlacedEntity } from '@/core/types';
+import { getDef } from '@/build/Catalog';
 import { getEnvironment } from '@/assets/Materials';
 import { planetDirection, sunAboveHorizon, sunDirection } from '@/world/Sky';
 
@@ -226,13 +228,25 @@ const SUN_COLOUR: readonly ColourKey[] = [
  *     extra 19% exactly repays the 50-degree transit clamp above
  *     (sin 50 / sin 72 = 0.81), so flat-ground irradiance at noon is the
  *     bible's number.
- *   * A golden shoulder that peaks at 3.05 rather than 5.20. At t=0.72 flat
- *     regolith still only collects `I * sin(10.8 deg)`, so the shoulder is
- *     what stops the basin falling off a cliff as the sun sets — but it is now
- *     sized so that a sun-facing wall sits just under the ACES shoulder
- *     instead of being driven straight through it.
  *   * Everything before dawn and after dusk scaled down to match, because a
  *     26% surface returns 5.8x what a 4.5% one did for the same light.
+ *
+ * GOLDEN-HOUR RE-SIZE (art-director review r1). The shoulder used to peak at
+ * 3.05, and the measured hero frame came back at mean luminance 31/255 with
+ * 85.5% of its pixels under display 48 and effectively no highlights — a
+ * marketing shot with nothing in the top two stops. The cause is geometric and
+ * unavoidable: at t=0.72 the sun is 10.8 degrees up, so flat regolith collects
+ * only `I * 0.187` while the sky term stays flat. The only lever that lifts the
+ * *ground* without also lifting the sky is the key, so the golden window is
+ * raised ~41%:
+ *
+ *   0.66  3.40 -> 4.60     0.70  3.05 -> 4.30
+ *   0.74  3.05 -> 4.30     0.79  2.55 -> 3.40
+ *
+ * A sun-facing wall at 4.30 sits in the ACES shoulder rather than under it,
+ * which is where the specular hits and the blown neon edges come from. The
+ * key-to-fill band below carries the fill up with it, so shadows lift by the
+ * same factor and the *ratio* the violet depends on is unchanged.
  */
 const SUN_INTENSITY: readonly ScalarKey[] = [
   { t: 0.00, v: 0.22 },
@@ -242,10 +256,10 @@ const SUN_INTENSITY: readonly ScalarKey[] = [
   { t: 0.32, v: 2.60 },
   { t: 0.42, v: 3.90 },
   { t: 0.58, v: 3.90 },
-  { t: 0.66, v: 3.40 },
-  { t: 0.70, v: 3.05 },
-  { t: 0.74, v: 3.05 },
-  { t: 0.79, v: 2.55 },
+  { t: 0.66, v: 4.60 },
+  { t: 0.70, v: 4.30 },
+  { t: 0.74, v: 4.30 },
+  { t: 0.79, v: 3.40 },
   { t: 0.83, v: 1.60 },
   { t: 0.88, v: 0.62 },
   { t: 0.94, v: 0.28 },
@@ -279,21 +293,30 @@ const SUN_NIGHT_FLOOR: readonly ScalarKey[] = [
 /**
  * Tone-mapping exposure.
  *
- * This is the second half of the golden-hour grade: 0.96 at high noon (let the
- * key do the work and keep the highlights out of the ACES shoulder), 1.20
- * through 0.70–0.80 so the amber shoulder sings, and 1.22 after dark to lift
- * the neon out of an otherwise genuinely dark frame.
+ * This is the second half of the golden-hour grade: a lifted middle of the day,
+ * 1.20 through 0.70–0.80 so the amber shoulder sings, and 1.22 after dark to
+ * lift the neon out of an otherwise genuinely dark frame.
+ *
+ * NOON RE-SIZE (art-director review r1). 0.96/0.98 through 0.44–0.60 was set to
+ * "keep the highlights out of the ACES shoulder", and it succeeded far too
+ * well: the measured 12:00 frame had 0.84% of its pixels above display 200 —
+ * a noon on an airless moon with no specular hits anywhere. Deck plate at
+ * `#e8e6f2` under a 3.90 key *should* be near clipping when it faces the sun;
+ * at 0.96 it never gets there. 1.10/1.12 puts the top of the deck, the painted
+ * white metal and the polished rails into the shoulder where they belong,
+ * without touching the shadow end (ACES is nearly linear down there, so the
+ * violet floor moves by a few display values and the ratio not at all).
  */
 const EXPOSURE: readonly ScalarKey[] = [
   { t: 0.00, v: 1.22 },
   { t: 0.15, v: 1.22 },
   { t: 0.23, v: 1.14 },
-  { t: 0.33, v: 1.04 },
-  { t: 0.44, v: 0.96 },
-  { t: 0.60, v: 0.98 },
-  { t: 0.70, v: 1.20 },
-  { t: 0.80, v: 1.20 },
-  { t: 0.87, v: 1.20 },
+  { t: 0.33, v: 1.06 },
+  { t: 0.44, v: 1.10 },
+  { t: 0.60, v: 1.12 },
+  { t: 0.70, v: 1.30 },
+  { t: 0.80, v: 1.30 },
+  { t: 0.87, v: 1.26 },
   { t: 0.94, v: 1.22 },
 ];
 
@@ -441,8 +464,23 @@ const ENV_AVG_LUMINANCE = 0.05;
  */
 const KEY_FILL_MIN = 6;
 const KEY_FILL_MAX = 9;
-/** Hard ceiling on how much the guard may scale the fill up in one frame. */
-const FILL_BOOST_MAX = 3.2;
+/**
+ * Hard ceiling on how much the guard may scale the fill up in one frame.
+ *
+ * Measured at the raised golden key the guard was *saturating* here: it asked
+ * for the band, hit the 3.2 cap and reported a key-to-fill ratio of 18:1 —
+ * twice the ceiling it exists to enforce, and the direct cause of 85% of the
+ * hero frame sitting under display 48. Noon was worse (~30:1).
+ *
+ * 5.0 lets the guard actually reach the band at golden hour and get close at
+ * noon. It is not raised further because the hemisphere it scales is strongly
+ * blue-weighted (`HEMI_SKY` is violet by design): a boost big enough to satisfy
+ * the ratio at every hour would put more blue on the regolith than the sun puts
+ * warm, and the moon would go navy — the exact failure the terrain shader was
+ * just pulled out of. The guard is allowed to under-deliver rather than
+ * re-introduce it.
+ */
+const FILL_BOOST_MAX = 5.0;
 
 // ---------------------------------------------------------------------------
 // Gas-giant placement.
@@ -490,6 +528,28 @@ export interface LightingDebug {
   shadowRadius: number;
   shadowTexel: number;
   shadowCasters: number;
+  /** Practical point lights currently contributing (intensity > 0.01). */
+  practicalsLit: number;
+  /** Emitters the last scan found in range, before the top-N cut. */
+  practicalCandidates: number;
+  /** How many re-scores have run since init — a stuck pool shows up here. */
+  practicalScans: number;
+  /**
+   * What the pool is pointed at, for eyeballing an assignment in a capture.
+   * Only the first `practicalsLit` entries are current — the array is a reused
+   * buffer, so anything past that is last frame's leftovers.
+   */
+  practicals: readonly PracticalReport[];
+}
+
+/** One row of `LightingDebug.practicals`. */
+export interface PracticalReport {
+  id: number;
+  colour: string;
+  intensity: number;
+  x: number;
+  y: number;
+  z: number;
 }
 
 let debugSnapshot: LightingDebug | null = null;
@@ -551,6 +611,180 @@ function castableMaterial(mat: THREE.Material | THREE.Material[] | undefined): b
 }
 
 // ---------------------------------------------------------------------------
+// Practicals
+//
+// Until now the entire park was lit by three lights, and every practical in it
+// — the bulb strings, the pink neon ring, the lamp posts, the crystal shelves —
+// was emissive geometry plus a painted glow decal. Emissive geometry does not
+// illuminate anything: at night a guest standing directly under a lamp post was
+// a black silhouette inside a bright pool, and the regolith beside a glowing
+// crystal received no cyan bounce at all. The art bible budgets "cheap point
+// lights for the ~8 most important"; this is that budget, spent.
+//
+// The pool is a FIXED array of ten `PointLight`s allocated once in `init()`.
+// They are never added or removed and never have `.visible` toggled, because
+// three.js hashes the *count* of visible lights into the program cache key —
+// changing it forces a full shader recompile of every material in the park.
+// An unused slot therefore sits in the scene at intensity 0, which costs a
+// handful of ALU per fragment and nothing else.
+//
+// Every 0.25 s the pool re-scores the placed entities by
+// `power / distance-to-camera^2` and keeps the ten best, preferring slots that
+// already hold a winner so the assignment is stable frame to frame. A slot that
+// does change hands fades out, swaps identity while dark, and fades back in
+// over ~0.3 s, so a light can never pop.
+// ---------------------------------------------------------------------------
+
+/** How many practicals may be lit at once. Fixed for the life of the process. */
+const PRACTICAL_COUNT = 10;
+/** Physical inverse-square falloff — the whole point of the exercise. */
+const PRACTICAL_DECAY = 2;
+/** Default cut-off radius, metres. */
+const PRACTICAL_RANGE = 18;
+/** Seconds between re-scores. Damping covers the gap. */
+const PRACTICAL_SCAN_INTERVAL = 0.25;
+/** Exponential rate for the fade in/out; ~0.3 s to settle. */
+const PRACTICAL_DAMP = 9;
+/**
+ * Wall-clock frame length at or above which the fade is skipped entirely.
+ * 0.25 s is 4 fps: below that a 0.3 s cross-fade cannot be seen as a fade, only
+ * as a missing light, so the pool snaps instead.
+ */
+const PRACTICAL_INSTANT_STEP = 0.24;
+/** Beyond this the pool ignores an emitter outright, whatever its score. */
+const PRACTICAL_MAX_DISTANCE = 190;
+
+/** What a lit thing contributes, and where its light actually hangs. */
+interface PracticalSpec {
+  /** sRGB hue of the emitter's own glow — taken from the model that draws it. */
+  hex: number;
+  /** Height of the emitter above the entity anchor, metres. */
+  height: number;
+  /** Candela at full night. Also the scoring weight. */
+  power: number;
+  /** Cut-off radius, metres. */
+  range: number;
+}
+
+/**
+ * Scenery practicals, keyed by catalog id.
+ *
+ * Heights and hues are read off the models in @/assets/PropModels: the beacon
+ * lamp's globe really does sit at 3.66 m and really is `custard`, the crystal's
+ * emissive collar is `cyan`, the holo projector throws `cyan`. Anything not
+ * listed here (benches, bins, planters, topiary) has no practical and is
+ * skipped — a bench's mint indicator strip is not a light source.
+ */
+const SCENERY_PRACTICALS: Readonly<Record<string, PracticalSpec>> = {
+  'sce-lamp':      { hex: 0xffd166, height: 3.66, power: 26, range: 17 },
+  'sce-crystal':   { hex: 0x4fd6ff, height: 1.90, power: 17, range: 15 },
+  'sce-holo':      { hex: 0x7fe6ff, height: 2.75, power: 20, range: 16 },
+  'sce-fountain':  { hex: 0x8fe4ff, height: 1.30, power: 15, range: 14 },
+  'sce-glasstree': { hex: 0x9ff0d8, height: 2.80, power: 14, range: 14 },
+  'sce-arch':      { hex: 0xff4fd8, height: 5.20, power: 26, range: 20 },
+  'sce-firework':  { hex: 0xff7a29, height: 1.80, power: 12, range: 12 },
+  'sce-statue':    { hex: 0xcfe9ff, height: 2.40, power: 10, range: 12 },
+  'sce-banner':    { hex: 0xffd166, height: 3.10, power: 8, range: 11 },
+  'sce-speaker':   { hex: 0xff7a29, height: 2.60, power: 8, range: 10 },
+};
+
+/**
+ * Warm-lamp hue per shop / facility, mirroring the `warm` field of each stall
+ * spec in @/assets/PropModels. A noodle bar throws amber, the ion bar throws
+ * cyan; using one generic hue for all of them is what makes a night midway read
+ * as a car park.
+ */
+const SHOP_PRACTICAL_HUE: Readonly<Record<string, number>> = {
+  'shop-noodles': 0xffbe6a,
+  'shop-burger': 0xffca7a,
+  'shop-cryocream': 0x9fe0ff,
+  'shop-pretzel': 0xffb257,
+  'shop-ionfizz': 0x6fd8ff,
+  'shop-darkmatter': 0xffa056,
+  'shop-bazaar': 0xffc98f,
+  'shop-astrohats': 0x86f0d0,
+  'shop-balloons': 0xffb673,
+  'fac-recycler': 0xbdf2e6,
+  'fac-medbay': 0xffd0c4,
+  'fac-infokiosk': 0x8fd8ff,
+};
+
+/**
+ * Signage / glow hue per ride, mirroring the `accent` and `glowHue` each
+ * builder in @/assets/RideModels passes to its sign panels and strobes.
+ */
+const RIDE_PRACTICAL_HUE: Readonly<Record<string, number>> = {
+  'ride-rocketpups': 0xffd166,
+  'ride-moonhopper': 0x4ff0c1,
+  'ride-cratercrawler': 0xffd166,
+  'ride-lunarcarousel': 0xff4fd8,
+  'ride-observatory': 0x4fd6ff,
+  'ride-teacups': 0xff4fd8,
+  'ride-gardenwalk': 0x4ff0c1,
+  'ride-orbitspinner': 0xff7a29,
+  'ride-zerogdrop': 0xff3b57,
+  'ride-solarswing': 0xffd166,
+  'ride-meteorstorm': 0xff4fd8,
+  'ride-astrowhip': 0x4fd6ff,
+  'ride-methaneflume': 0x4ff0c1,
+  'ride-icerapids': 0x4fd6ff,
+  'ride-skytram': 0xff7a29,
+  'ride-monorail': 0xffd166,
+  'coaster-cometchaser': 0xff3b57,
+  'coaster-gravitywell': 0xff4fd8,
+  'coaster-junior': 0x4ff0c1,
+};
+
+/**
+ * The practical a placed entity contributes, or null if it has none.
+ *
+ * Rides hang their light low rather than at the top of the envelope: the neon
+ * that actually exists on a 42 m drop tower is on its station, its entrance
+ * arch and its base ring, not on the brake fins at the top. A light at a
+ * quarter of the envelope pools on the deck where the guests are, which is
+ * what the frame needs to see.
+ */
+function practicalFor(e: PlacedEntity): PracticalSpec | null {
+  if (e.status === 'construction') return null;
+  const scenery = SCENERY_PRACTICALS[e.defId];
+  if (scenery) return scenery;
+  const def = getDef(e.defId);
+  if (!def) return null;
+  if (def.category === 'ride') {
+    const coaster = e.defId.startsWith('coaster-');
+    const env = 'envelopeHeight' in def ? def.envelopeHeight : 10;
+    return {
+      hex: RIDE_PRACTICAL_HUE[e.defId] ?? 0xffd166,
+      height: clamp(env * 0.25, 3, 7),
+      power: coaster ? 46 : 38,
+      range: coaster ? 30 : 26,
+    };
+  }
+  if (def.category === 'shop' || def.category === 'facility') {
+    return {
+      hex: SHOP_PRACTICAL_HUE[e.defId] ?? 0xffc07a,
+      height: 3.9,
+      power: 27,
+      range: 20,
+    };
+  }
+  return null;
+}
+
+/** One slot of the pool: a light, who it belongs to, and its fade state. */
+interface PracticalSlot {
+  light: THREE.PointLight;
+  /** Entity id the light is currently *being* — -1 while idle. */
+  id: number;
+  /** Entity id the scan wants it to become. */
+  want: number;
+  /** Spec of `id`, so the fade does not have to re-look-it-up. */
+  spec: PracticalSpec | null;
+  /** 0..1 fade level; identity only changes while this is ~0. */
+  level: number;
+}
+
+// ---------------------------------------------------------------------------
 // System
 // ---------------------------------------------------------------------------
 
@@ -563,18 +797,54 @@ const ALT_UP = new THREE.Vector3(0, 0, 1);
  */
 const KEY_MAX_SIN = Math.sin(50 * Math.PI / 180);
 /**
- * Lowest altitude the key is allowed to fall to, as sin(altitude).
+ * Lowest altitude the key is allowed to fall to, as sin(altitude), per phase.
+ *
  * Below the horizon the key stops being the sun and becomes planet-shine
  * bouncing off the crystal shelves, which arrives from just above the ground
- * rather than from underneath it.
+ * rather than from underneath it — hence a floor at all. 0.15 (8.6 deg) is
+ * that floor for most of the day, and it is inert while the sun is genuinely up.
+ *
+ * THE GOLDEN WINDOW IS DIFFERENT, and this is the second half of the "the hero
+ * frame is 31/255" fix. Luna Prime's basin is ringed by 20–40 m mesas and
+ * crater rims. Measured at t=0.72 with the sun at its true 10.8 degrees, a
+ * 30 m rim throws a 157 m shadow — longer than the visible basin — so the
+ * marketing shot was photographing a park that was *entirely inside its own
+ * terrain shadow*. The measurement is unambiguous: the same frame captured with
+ * the shadow map disabled lifts the foreground regolith from display 9 to 27
+ * and the mid-basin from 3 to 34.
+ *
+ * Holding the golden key at ~21 degrees instead clears the rims, roughly
+ * doubles flat-ground irradiance (sin 0.367 vs 0.187) and still throws a 107 m
+ * shadow off a 42 m drop tower — 26 path tiles, against a review requirement of
+ * 8. The sun *disc* stays where the sky's ephemeris draws it; this rig already
+ * separates key altitude from disc altitude at the other end of the day (see
+ * KEY_MAX_SIN), and a 10-degree lift is far less visible than a transit clamp
+ * of 22.
  */
-const KEY_MIN_SIN = 0.15;
+const KEY_MIN_SIN_RAMP: readonly ScalarKey[] = [
+  { t: 0.00, v: 0.15 },
+  { t: 0.58, v: 0.15 },
+  { t: 0.66, v: 0.26 },
+  { t: 0.72, v: 0.34 },
+  { t: 0.78, v: 0.30 },
+  { t: 0.86, v: 0.19 },
+  { t: 0.93, v: 0.15 },
+];
 /**
  * Bearing used for the key when the sun is exactly at transit and has no
- * horizontal component at all to clamp against. Matches @/world/Sky's
- * SUN_AZIMUTH so the key keeps travelling along the same arc.
+ * horizontal component at all to clamp against.
+ *
+ * Read out of @/world/Sky's own ephemeris rather than kept as a second copy of
+ * SUN_AZIMUTH — a hard-coded duplicate silently became wrong the moment the sky
+ * re-aimed its arc, and the failure mode (the key jumping bearing for the two
+ * frames either side of transit) is invisible in review and obvious in motion.
+ * Sampled at t=0.40, where the sun is high but still has a healthy horizontal
+ * component to read the bearing from.
  */
-const KEY_FALLBACK_AZIMUTH = Math.PI * 0.35;
+const KEY_FALLBACK_AZIMUTH = (() => {
+  const d = sunDirection(0.40);
+  return Math.atan2(d.z, d.x);
+})();
 
 /**
  * Half-extent ladder for the shadow ortho box, in metres.
@@ -601,6 +871,7 @@ export class LightingSystem implements System {
   private hemi!: THREE.HemisphereLight;
   private planet!: THREE.DirectionalLight;
   private fog!: THREE.FogExp2;
+  private practicals: PracticalSlot[] = [];
 
   private offQuality: (() => void) | null = null;
 
@@ -637,6 +908,20 @@ export class LightingSystem implements System {
   // --- shadow policy bookkeeping ---
   private policyTimer = 0;
   private shadowCasters = 0;
+
+  // --- practical pool bookkeeping ---
+  private practicalTimer = 0;
+  /** Scratch scoreboard, reused by every scan. */
+  private scoreIds = new Int32Array(PRACTICAL_COUNT);
+  private scoreVals = new Float64Array(PRACTICAL_COUNT);
+  private scoreCount = 0;
+  /** Reused debug rows — filled in place, never reallocated. */
+  private practicalDebug: PracticalReport[] = [];
+  private practicalLit = 0;
+  private practicalCandidates = 0;
+  private practicalScans = 0;
+  /** Wall-clock milliseconds at the previous pool update; 0 before the first. */
+  private practicalClock = 0;
 
   init(ctx: GameContext): void {
     const { scene, state } = ctx;
@@ -681,7 +966,21 @@ export class LightingSystem implements System {
     this.planet.position.copy(this.vPlanet).multiplyScalar(900);
     scene.add(this.planet);
 
-    // --- 4. fog: a vacuum, not a forest -------------------------------------
+    // --- 4. the practical pool ----------------------------------------------
+    // Allocated once, here, and never resized: see the note above PRACTICAL_
+    // COUNT for why the *number* of lights in the scene has to be constant.
+    for (let i = 0; i < PRACTICAL_COUNT; i++) {
+      const light = new THREE.PointLight(0xffffff, 0, PRACTICAL_RANGE, PRACTICAL_DECAY);
+      light.name = `practical${i}`;
+      light.castShadow = false;
+      // Park them at the origin, dark, until the first scan assigns them.
+      light.position.set(0, 6, 0);
+      scene.add(light);
+      this.practicals.push({ light, id: -1, want: -1, spec: null, level: 0 });
+      this.practicalDebug.push({ id: -1, colour: '#000000', intensity: 0, x: 0, y: 0, z: 0 });
+    }
+
+    // --- 5. fog: a vacuum, not a forest -------------------------------------
     this.fog = new THREE.FogExp2(0x2a2340, this.fogDensity);
     scene.fog = this.fog;
 
@@ -750,7 +1049,8 @@ export class LightingSystem implements System {
     // The lower softMax knee is 0.14 rather than 0.25: a wide knee was quietly
     // lifting the golden-hour key from its true 10.8 degrees to 17, shortening
     // the one set of long shadows the hero shot is built on.
-    const keySin = softMin(softMax(rawElevation, KEY_MIN_SIN, 0.14), KEY_MAX_SIN, 0.04);
+    const keyFloor = rampScalar(KEY_MIN_SIN_RAMP, f);
+    const keySin = softMin(softMax(rawElevation, keyFloor, 0.14), KEY_MAX_SIN, 0.04);
     const keyCos = Math.sqrt(Math.max(0, 1 - keySin * keySin));
     const hLen = Math.hypot(this.vToSun.x, this.vToSun.z);
     if (hLen > 1e-4) {
@@ -883,6 +1183,11 @@ export class LightingSystem implements System {
     this.exposure = damp(this.exposure, exposureTarget, 4.5, step);
     renderer.toneMappingExposure = this.exposure;
 
+    // --- practicals ---------------------------------------------------------
+    // Ramped by how far the sun is under the horizon, so a lamp post costs
+    // nothing in the middle of the day and owns the frame after sunset.
+    this.updatePracticals(ctx, 1 - daylight);
+
     // --- shadows ------------------------------------------------------------
     if (this.sun.castShadow !== state.quality.shadows) this.applyQuality(ctx);
     if (this.sun.castShadow) this.fitShadow(camera, state.quality.shadowMapSize, step);
@@ -908,7 +1213,174 @@ export class LightingSystem implements System {
       shadowRadius: this.shadowRadius,
       shadowTexel: this.shadowTexel,
       shadowCasters: this.shadowCasters,
+      practicalsLit: this.practicalLit,
+      practicalCandidates: this.practicalCandidates,
+      practicalScans: this.practicalScans,
+      practicals: this.practicalDebug,
     };
+  }
+
+  /**
+   * Re-scores and drives the practical pool.
+   *
+   * `night` is 1 once the sun is under the horizon and 0 in daylight. Nothing
+   * here allocates: the scoreboard is two preallocated typed arrays and the
+   * colour is one scratch instance.
+   */
+  private updatePracticals(ctx: GameContext, night: number): void {
+    const { state, camera } = ctx;
+
+    // The pool runs on wall time, not on the frame clock. `dt` is clamped to
+    // 0.1 s upstream so that a tab-out cannot explode the simulation, and on a
+    // software rasteriser (or after a stall) that clamp stretches a 0.3 s
+    // cosmetic fade into half a minute of real time — which is exactly how a
+    // headless capture ends up photographing a park whose practicals are still
+    // ramping. The 0.25 s cap stops a genuine multi-second stall from snapping.
+    const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const wall = this.practicalClock === 0
+      ? 0.25
+      : clamp((nowMs - this.practicalClock) / 1000, 0, 0.25);
+    this.practicalClock = nowMs;
+    // Below ~4 fps the pool hands over immediately instead of cross-fading.
+    const instant = wall >= PRACTICAL_INSTANT_STEP;
+
+    // --- 1. re-score, at 4 Hz -----------------------------------------------
+    this.practicalTimer -= wall;
+    if (this.practicalTimer <= 0) {
+      this.practicalTimer = PRACTICAL_SCAN_INTERVAL;
+      this.scoreCount = 0;
+      this.practicalScans++;
+      this.practicalCandidates = 0;
+      // Only worth walking the park while the practicals can actually be seen;
+      // in daylight every slot is going to be multiplied to zero anyway.
+      if (night > 0.02) {
+        const cx = camera.position.x;
+        const cy = camera.position.y;
+        const cz = camera.position.z;
+        const maxSq = PRACTICAL_MAX_DISTANCE * PRACTICAL_MAX_DISTANCE;
+        for (const e of state.entities.values()) {
+          const spec = practicalFor(e);
+          if (!spec) continue;
+          const dx = e.world.x - cx;
+          const dy = e.world.y + spec.height - cy;
+          const dz = e.world.z - cz;
+          const dSq = dx * dx + dy * dy + dz * dz;
+          if (dSq > maxSq) continue;
+          // Inverse-square importance: what this emitter is *worth* on screen.
+          // The 25 m2 floor stops a light the camera is sitting inside from
+          // winning by an arbitrarily large margin.
+          this.practicalCandidates++;
+          this.insertScore(e.id, spec.power / Math.max(25, dSq));
+        }
+      }
+      this.assignPracticals(state.entities);
+    }
+
+    // --- 2. drive the slots -------------------------------------------------
+    this.practicalLit = 0;
+    for (let i = 0; i < this.practicals.length; i++) {
+      const slot = this.practicals[i];
+      const swapping = slot.id !== slot.want;
+      // A slot that is handing one emitter over to another fades to black
+      // *before* it teleports, so no light ever flies across the park with its
+      // beam on. Two cases skip that fade because there is nothing to hide:
+      //   * the slot is idle, so there is no outgoing light to fade;
+      //   * the renderer is below ~4 fps, where a 0.3 s ramp is not a ramp — it
+      //     is one black frame followed by one lit frame, which is a worse
+      //     artefact than the pop it was meant to prevent (and is precisely how
+      //     a headless capture photographs a park with its lamps switched off).
+      const coldStart = slot.id < 0;
+      if (swapping && (coldStart || instant || slot.level < 0.02)) {
+        slot.id = slot.want;
+        const target = slot.id >= 0 ? state.entities.get(slot.id) : undefined;
+        slot.spec = target ? practicalFor(target) : null;
+        if (target && slot.spec) {
+          slot.light.position.set(
+            target.world.x,
+            target.world.y + slot.spec.height,
+            target.world.z,
+          );
+          slot.light.color.setHex(slot.spec.hex, THREE.SRGBColorSpace);
+          slot.light.distance = slot.spec.range;
+          slot.level = coldStart || instant ? 1 : 0;
+        } else {
+          slot.level = 0;
+        }
+      } else {
+        // Not handing over: ramp toward full if the slot holds something, and
+        // toward black if it is being retired or has nothing to show.
+        slot.level = damp(slot.level, swapping || slot.id < 0 ? 0 : 1, PRACTICAL_DAMP, wall);
+      }
+      const spec = slot.spec;
+      if (!spec || slot.id < 0) {
+        slot.light.intensity = 0;
+        continue;
+      }
+      // A closed or broken ride still has its signage on, just dimmer.
+      const owner = state.entities.get(slot.id);
+      const open = !owner || owner.status === 'operating' ? 1 : 0.45;
+      const intensity = spec.power * slot.level * night * open;
+      slot.light.intensity = intensity;
+      if (intensity > 0.01) {
+        const row = this.practicalDebug[this.practicalLit++];
+        row.id = slot.id;
+        row.colour = `#${slot.light.color.getHexString()}`;
+        row.intensity = Math.round(intensity * 100) / 100;
+        row.x = Math.round(slot.light.position.x * 10) / 10;
+        row.y = Math.round(slot.light.position.y * 10) / 10;
+        row.z = Math.round(slot.light.position.z * 10) / 10;
+      }
+    }
+  }
+
+  /** Insertion sort into the fixed-size, descending scoreboard. */
+  private insertScore(id: number, score: number): void {
+    let at = this.scoreCount;
+    if (at === PRACTICAL_COUNT) {
+      if (score <= this.scoreVals[PRACTICAL_COUNT - 1]) return;
+      at = PRACTICAL_COUNT - 1;
+    } else {
+      this.scoreCount++;
+    }
+    while (at > 0 && this.scoreVals[at - 1] < score) {
+      this.scoreVals[at] = this.scoreVals[at - 1];
+      this.scoreIds[at] = this.scoreIds[at - 1];
+      at--;
+    }
+    this.scoreVals[at] = score;
+    this.scoreIds[at] = id;
+  }
+
+  /**
+   * Maps the winners onto slots, keeping every slot that already holds one.
+   *
+   * Stability is the whole job here: a naive "slot i gets winner i" assignment
+   * reshuffles the pool every time two emitters swap rank, and since every
+   * reassignment costs a 0.3 s fade the park would visibly breathe.
+   */
+  private assignPracticals(entities: Map<number, PlacedEntity>): void {
+    // Pass 1: any slot whose current entity is still a winner keeps it.
+    for (const slot of this.practicals) {
+      let keep = false;
+      for (let i = 0; i < this.scoreCount; i++) {
+        if (this.scoreIds[i] === slot.id && slot.id >= 0 && entities.has(slot.id)) {
+          keep = true;
+          this.scoreIds[i] = -1; // claimed
+          break;
+        }
+      }
+      slot.want = keep ? slot.id : -1;
+    }
+    // Pass 2: hand the unclaimed winners to the free slots, best first.
+    let next = 0;
+    for (const slot of this.practicals) {
+      if (slot.want >= 0) continue;
+      while (next < this.scoreCount && this.scoreIds[next] < 0) next++;
+      if (next >= this.scoreCount) break;
+      slot.want = this.scoreIds[next];
+      this.scoreIds[next] = -1;
+      next++;
+    }
   }
 
   /**
@@ -1028,6 +1500,15 @@ export class LightingSystem implements System {
     this.sun?.dispose();
     this.hemi?.dispose();
     this.planet?.dispose();
+
+    for (const slot of this.practicals) {
+      slot.light.intensity = 0;
+      slot.light.dispose();
+      slot.light.removeFromParent();
+    }
+    this.practicals.length = 0;
+    this.practicalDebug.length = 0;
+    this.practicalLit = 0;
 
     this.sun?.removeFromParent();
     this.sunTarget?.removeFromParent();

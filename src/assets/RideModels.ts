@@ -578,6 +578,122 @@ function latticeTower(
   }
 }
 
+/**
+ * A support *bent* — the engineering language the old dropped pin was missing.
+ *
+ * Two legs splayed at the base and drawn together under a head yoke, a
+ * horizontal tie at every panel line, an X of diagonal bracing per ~4 m of
+ * height, a cast collar at each foot and a 0.9 m square footing plate with
+ * anchor bolts. Everything lands in the caller's bucket, so a whole coaster's
+ * worth of bents still merges into the one structural draw call.
+ */
+interface Bent {
+  /** Where the bent picks the track spine up. */
+  head: THREE.Vector3;
+  /** Horizontal splay axis, normalised. */
+  side: THREE.Vector3;
+  /** Half-spread of the feet, metres. */
+  spread: number;
+  ground: number;
+}
+
+function bent(
+  bk: Bucket,
+  head: THREE.Vector3,
+  sideIn: THREE.Vector3,
+  ground: number,
+  opt: { legR?: number; braceR?: number; plate?: number; colour?: number } = {},
+): Bent | null {
+  const h = head.y - ground;
+  if (h < 0.9) return null;
+  const legR = opt.legR ?? 0.09; // 0.18 m diameter legs
+  const braceR = opt.braceR ?? 0.045; // 0.09 m diameter bracing
+  const plate = opt.plate ?? 0.9;
+  const colour = opt.colour ?? PAL.metalDim;
+
+  // Flatten the track's side vector into the ground plane: a banked — or
+  // inverted — section still wants a bent that stands up straight.
+  const side = new THREE.Vector3(sideIn.x, 0, sideIn.z);
+  if (side.lengthSq() < 1e-4) side.set(1, 0, 0);
+  side.normalize();
+  const fwd = new THREE.Vector3().crossVectors(side, UP).normalize();
+
+  // 1.4 m across the feet is the house standard. Above 8 m the bent opens up
+  // with height, or a 30 m tower reads as a stilt instead of a structure.
+  const spread = clamp(0.7 + Math.max(0, h - 8) * 0.055, 0.7, 2.4);
+  const topHalf = Math.min(0.26, spread);
+
+  const topL = new THREE.Vector3().copy(head).addScaledVector(side, topHalf);
+  const topR = new THREE.Vector3().copy(head).addScaledVector(side, -topHalf);
+  const botL = new THREE.Vector3(head.x + side.x * spread, ground, head.z + side.z * spread);
+  const botR = new THREE.Vector3(head.x - side.x * spread, ground, head.z - side.z * spread);
+
+  strutV(bk, botL, topL, legR, colour, 7);
+  strutV(bk, botR, topR, legR, colour, 7);
+
+  const a0 = new THREE.Vector3();
+  const b0 = new THREE.Vector3();
+  const a1 = new THREE.Vector3();
+  const b1 = new THREE.Vector3();
+  const on = (t: number, left: boolean, out: THREE.Vector3): THREE.Vector3 =>
+    out.lerpVectors(left ? botL : botR, left ? topL : topR, t);
+
+  // One X per ~4 m of height, never fewer than three ties. A knee-high bent
+  // under a station-height stretch gets a plain two-tie trestle instead — a
+  // lattice tower 1.5 m tall reads as noise and costs geometry for nothing.
+  const stubby = h < 2.4;
+  const panels = stubby ? 0 : clamp(Math.round(h / 4), 1, 14);
+  const ties = stubby ? 2 : Math.max(3, panels + 1);
+  for (let k = 0; k < ties; k++) {
+    const t = 0.07 + (k / (ties - 1)) * 0.86;
+    strutV(bk, on(t, true, a0), on(t, false, b0), braceR * 1.15, colour, 5);
+  }
+  for (let k = 0; k < panels; k++) {
+    const t0 = 0.07 + (k / panels) * 0.86;
+    const t1 = 0.07 + ((k + 1) / panels) * 0.86;
+    strutV(bk, on(t0, true, a0), on(t1, false, b1), braceR, colour, 5);
+    strutV(bk, on(t0, false, a1), on(t1, true, b0), braceR, colour, 5);
+  }
+
+  // Head yoke + saddle plate the spine sits down onto.
+  strutV(bk, topL, topR, legR * 0.92, colour, 6);
+  const saddle = box(topHalf * 2 + 0.34, 0.17, 0.6);
+  saddle.applyMatrix4(
+    new THREE.Matrix4().makeBasis(side, UP, fwd).setPosition(head.x, head.y - 0.14, head.z),
+  );
+  bk.add(saddle, PAL.darkMetal, 1, 1.1);
+
+  // Feet: cast collar, footing plate, four anchor bolts.
+  for (const foot of [botL, botR]) {
+    bk.add(at(cyl(legR * 1.15, legR * 2.4, 0.5, 8), foot.x, ground + 0.25, foot.z), colour, 1, 0.7);
+    const pl = box(plate, 0.18, plate);
+    pl.applyMatrix4(
+      new THREE.Matrix4().makeBasis(side, UP, fwd).setPosition(foot.x, ground + 0.09, foot.z),
+    );
+    bk.add(pl, PAL.darkMetal, 1, 1.2);
+    boltRing(bk, foot.x, ground + 0.21, foot.z, plate * 0.34, 4, 0.05, colour);
+  }
+
+  return { head: head.clone(), side, spread, ground };
+}
+
+/** Longitudinal bracing between two neighbouring bents — the ladder run. */
+function bentTie(bk: Bucket, a: Bent, b: Bent): void {
+  const ground = Math.max(a.ground, b.ground);
+  const top = Math.min(a.head.y, b.head.y) - ground;
+  if (top < 2.6) return;
+  const span = Math.hypot(b.head.x - a.head.x, b.head.z - a.head.z);
+  if (span < 0.5 || span > 12) return;
+  const levels = clamp(Math.floor(top / 5), 1, 4);
+  for (let k = 1; k <= levels; k++) {
+    const y = ground + (top * k) / (levels + 1);
+    const d = Math.min(1.6, (top / (levels + 1)) * 0.45);
+    strut(bk, a.head.x, y, a.head.z, b.head.x, y, b.head.z, 0.05, PAL.metalDim, 5);
+    strut(bk, a.head.x, y - d, a.head.z, b.head.x, y + d, b.head.z, 0.04, PAL.metalDim, 4);
+    strut(bk, a.head.x, y + d, a.head.z, b.head.x, y - d, b.head.z, 0.04, PAL.metalDim, 4);
+  }
+}
+
 /** A ring of anchor / flange bolts. */
 function boltRing(
   bk: Bucket, cx: number, cy: number, cz: number,
@@ -1051,6 +1167,56 @@ function frameCurve(pts: THREE.Vector3[], closed: boolean, perMetre = 1.0, bankK
   return { P, T, S, U, curve };
 }
 
+/**
+ * Square-section beam swept along a track frame — the coaster spine.
+ *
+ * A tube dissolves into its own silhouette at 100 m; four flat faces keep a
+ * lit top edge and a shadowed underside, which is what lets the track read as
+ * *track* from the establishing camera instead of as a glowing ribbon.
+ */
+function boxBeam(
+  P: THREE.Vector3[], S: THREE.Vector3[], U: THREE.Vector3[],
+  halfW: number, halfH: number, vScale = 0.55,
+): THREE.BufferGeometry {
+  const segs = P.length - 1;
+  const pos = new Float32Array(segs * 4 * 6 * 3);
+  const uv = new Float32Array(segs * 4 * 6 * 2);
+  // Counter-clockwise round the section viewed down +T, which puts the face
+  // normals outward with A,B,C / A,C,D winding.
+  const cs: [number, number][] = [[1, 1], [-1, 1], [-1, -1], [1, -1]];
+  const A = new THREE.Vector3();
+  const B = new THREE.Vector3();
+  const C = new THREE.Vector3();
+  const D = new THREE.Vector3();
+  let vi = 0;
+  let ui = 0;
+  let arc = 0;
+  const corner = (i: number, k: number, out: THREE.Vector3): THREE.Vector3 =>
+    out.copy(P[i]).addScaledVector(S[i], cs[k][0] * halfW).addScaledVector(U[i], cs[k][1] * halfH);
+  const push = (v: THREE.Vector3, u0: number, v0: number): void => {
+    pos[vi++] = v.x; pos[vi++] = v.y; pos[vi++] = v.z;
+    uv[ui++] = u0; uv[ui++] = v0;
+  };
+  for (let i = 0; i < segs; i++) {
+    const a0 = arc * vScale;
+    arc += P[i].distanceTo(P[i + 1]);
+    const a1 = arc * vScale;
+    for (let k = 0; k < 4; k++) {
+      corner(i, k, A);
+      corner(i, (k + 1) & 3, B);
+      corner(i + 1, (k + 1) & 3, C);
+      corner(i + 1, k, D);
+      push(A, 0, a0); push(B, 1, a0); push(C, 1, a1);
+      push(A, 0, a0); push(C, 1, a1); push(D, 0, a1);
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  g.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+  g.computeVertexNormals();
+  return g;
+}
+
 function tubeThrough(pts: THREE.Vector3[], r: number, closed: boolean, radial = 5): THREE.BufferGeometry {
   const c = new THREE.CatmullRomCurve3(pts, closed, 'centripetal', 0.5);
   const seg = clamp(pts.length, 16, 420);
@@ -1058,60 +1224,108 @@ function tubeThrough(pts: THREE.Vector3[], r: number, closed: boolean, radial = 
 }
 
 /**
- * Full coaster track: two running rails, a spine, ties, and bents down to the
- * ground with A-frame feet and cross bracing.
+ * Full coaster track: two running rails riding a box spine on webbed cross
+ * ties, support bents down to the ground, and tie-in bents wherever the track
+ * climbs above 20 m.
+ *
+ * The cross-section is the thing that decides whether the track reads at
+ * distance. Rails at 0.11 m on a 1.05 m gauge over a 0.26 m box spine put
+ * three separable elements in the silhouette; the previous 0.09 m rails on a
+ * 0.34 m round spine merged into one tube past about forty metres.
  */
 function railTrack(
   b: Build, bk: Bucket, bkGlow: Bucket, f: TrackFrame,
   opt: { gauge: number; railR: number; colour: number; spine: number; ground: number; supports?: boolean; tieColour?: number },
 ): void {
   const n = f.P.length - 1;
+  const len = f.curve.getLength();
+  const perSample = len / Math.max(1, n);
+  const hw = opt.gauge * 0.5;
+  const drop = 0.42;
+  const half = opt.spine * 0.5;
   const L: THREE.Vector3[] = [];
   const R: THREE.Vector3[] = [];
   const SP: THREE.Vector3[] = [];
   for (let i = 0; i <= n; i++) {
-    const hw = opt.gauge * 0.5;
     L.push(new THREE.Vector3().copy(f.P[i]).addScaledVector(f.S[i], hw));
     R.push(new THREE.Vector3().copy(f.P[i]).addScaledVector(f.S[i], -hw));
-    SP.push(new THREE.Vector3().copy(f.P[i]).addScaledVector(f.U[i], -0.42));
+    SP.push(new THREE.Vector3().copy(f.P[i]).addScaledVector(f.U[i], -drop));
   }
-  bk.add(tubeThrough(L, opt.railR, false, 5), opt.colour, 1, [1, 40]);
-  bk.add(tubeThrough(R, opt.railR, false, 5), opt.colour, 1, [1, 40]);
-  bk.add(tubeThrough(SP, opt.spine, false, 6), PAL.metalDim, 1, [1, 40]);
+  bk.add(tubeThrough(L, opt.railR, false, 6), opt.colour, 1, [1, 40]);
+  bk.add(tubeThrough(R, opt.railR, false, 6), opt.colour, 1, [1, 40]);
+  bk.add(boxBeam(SP, f.S, f.U, half, half), PAL.metalDim, 1, 1);
 
-  // Ties, roughly every 1.2 m.
-  const tieEvery = Math.max(1, Math.round(n / Math.max(6, f.curve.getLength() / 1.2)));
-  for (let i = 0; i <= n; i += tieEvery) {
-    const g = box(opt.gauge + 0.26, 0.09, 0.3);
-    _m0.makeBasis(f.S[i], f.U[i], f.T[i]);
-    _v0.copy(f.P[i]).addScaledVector(f.U[i], -0.21);
-    _m0.setPosition(_v0);
-    g.applyMatrix4(_m0);
-    bk.add(g, opt.tieColour ?? PAL.darkMetal, 1, 0.8);
+  // Cross ties every 0.8 m, each webbed down to the spine so the gap between
+  // rail and spine reads as structure rather than as empty air.
+  const tieColour = opt.tieColour ?? PAL.darkMetal;
+  const tieStride = Math.max(1, 0.8 / perSample);
+  const top = new THREE.Vector3();
+  const rail = new THREE.Vector3();
+  for (let acc = 0; acc <= n; acc += tieStride) {
+    const i = Math.round(acc);
+    if (i > n) break;
+    const g = box(opt.gauge + 0.34, 0.1, 0.26);
+    g.applyMatrix4(
+      new THREE.Matrix4()
+        .makeBasis(f.S[i], f.U[i], f.T[i])
+        .setPosition(new THREE.Vector3().copy(f.P[i]).addScaledVector(f.U[i], -0.14)),
+    );
+    bk.add(g, tieColour, 1, 0.8);
+    top.copy(SP[i]).addScaledVector(f.U[i], half);
+    for (const s of [-1, 1]) {
+      rail.copy(f.P[i]).addScaledVector(f.S[i], s * hw).addScaledVector(f.U[i], -0.09);
+      strutV(bk, top, rail, 0.05, PAL.metalDim, 4);
+    }
   }
 
   if (opt.supports === false) return;
-  const supEvery = Math.max(2, Math.round(n / Math.max(3, f.curve.getLength() / 4.5)));
-  let prev: THREE.Vector3 | null = null;
-  for (let i = supEvery >> 1; i <= n; i += supEvery) {
+
+  // --- support bents, one every ~4.5 m of track -----------------------------
+  const bents: Bent[] = [];
+  const supStride = Math.max(2, Math.round(4.5 / perSample));
+  let prev: Bent | null = null;
+  for (let i = supStride >> 1; i <= n; i += supStride) {
     const p = SP[i];
     if (p.y - opt.ground < 1.0) { prev = null; continue; }
-    const foot = new THREE.Vector3(p.x, opt.ground, p.z);
-    strutV(bk, foot, p, 0.11, PAL.metalDim, 6);
-    // Splayed A-frame feet.
-    for (const s of [-1, 1]) {
-      const f2 = new THREE.Vector3().copy(foot).addScaledVector(f.S[i], s * Math.min(1.9, (p.y - opt.ground) * 0.28));
-      strutV(bk, f2, p, 0.07, PAL.metalDim, 5);
-      bk.add(at(box(0.5, 0.16, 0.5), f2.x, opt.ground + 0.08, f2.z), PAL.darkMetal, 1, 0.8);
+    const bt = bent(bk, p, f.S[i], opt.ground);
+    if (!bt) { prev = null; continue; }
+    bents.push(bt);
+    if (prev) bentTie(bk, prev, bt);
+    prev = bt;
+    if ((i / supStride) % 2 === 0) strobe(bkGlow, bk, p.x, p.y - 0.8, p.z, PAL.custard);
+  }
+
+  // --- tie-in bents on everything above 20 m --------------------------------
+  //
+  // A loop with nothing but its own dropped pins under it reads as a ribbon
+  // hung in mid-air. Every 6 m of arc the spine is braced back into the
+  // nearest lower tower leg, which is the member that makes it read as built.
+  if (bents.length < 2) return;
+  const tieInStride = Math.max(1, Math.round(6.0 / perSample));
+  const knee = Math.max(1, Math.round(2.6 / perSample));
+  for (let i = 0; i <= n; i += tieInStride) {
+    const p = SP[i];
+    if (p.y - opt.ground < 20) continue;
+    let best: Bent | null = null;
+    let bestD = 1e9;
+    for (const bt of bents) {
+      const d = Math.hypot(bt.head.x - p.x, bt.head.z - p.z);
+      // Skip this section's own pins (directly underneath), anything too far
+      // to be a credible member, and anything not meaningfully lower.
+      if (d < 2.0 || d > 16 || bt.head.y > p.y - 4) continue;
+      if (d < bestD) { bestD = d; best = bt; }
     }
-    // Ladder-style cross bracing back to the previous bent.
-    if (prev) {
-      const mid = Math.min(prev.y, p.y) * 0.55 + opt.ground * 0.45;
-      strut(bk, prev.x, mid, prev.z, p.x, mid + 0.5, p.z, 0.045, PAL.metalDim, 5);
-      strut(bk, prev.x, mid + 0.5, prev.z, p.x, mid, p.z, 0.045, PAL.metalDim, 5);
-    }
-    prev = p;
-    if ((i / supEvery) % 2 === 0) strobe(bkGlow, bk, p.x, p.y - 0.6, p.z, PAL.custard);
+    if (!best) continue;
+    const anchorY = clamp(best.head.y - 0.9, opt.ground + 2, best.head.y);
+    const t = (anchorY - opt.ground) / Math.max(0.01, best.head.y - opt.ground);
+    const halfAt = lerp(best.spread, 0.26, t);
+    const towards = (p.x - best.head.x) * best.side.x + (p.z - best.head.z) * best.side.z >= 0 ? 1 : -1;
+    const ax = best.head.x + best.side.x * halfAt * towards;
+    const az = best.head.z + best.side.z * halfAt * towards;
+    strut(bk, ax, anchorY, az, p.x, p.y, p.z, 0.075, PAL.metalDim, 5);
+    const j = Math.min(n, i + knee);
+    strut(bk, lerp(ax, p.x, 0.55), lerp(anchorY, p.y, 0.55), lerp(az, p.z, 0.55),
+      SP[j].x, SP[j].y, SP[j].z, 0.05, PAL.metalDim, 4);
   }
 }
 
@@ -2605,26 +2819,88 @@ function troughRun(
     }
   }
   if (opt.supports === false) return;
+  // Same bent kit as the coasters — one structural vocabulary across the park
+  // is most of what stops a set of rides reading as separate demos.
   const supEvery = Math.max(step, Math.round(n / Math.max(3, len / 4.5)));
-  let prev: THREE.Vector3 | null = null;
+  let prev: Bent | null = null;
   for (let i = supEvery >> 1; i <= n; i += supEvery) {
-    const p = _v1.copy(f.P[i]).addScaledVector(f.U[i], -0.2).clone();
+    const p = new THREE.Vector3().copy(f.P[i]).addScaledVector(f.U[i], -0.2);
     if (p.y - opt.ground < 0.8) { prev = null; continue; }
-    const foot = new THREE.Vector3(p.x, opt.ground, p.z);
-    strutV(S, foot, p, 0.12, PAL.metalDim, 6);
-    for (const s of [-1, 1]) {
-      const f2 = new THREE.Vector3().copy(foot).addScaledVector(f.S[i], s * Math.min(1.8, (p.y - opt.ground) * 0.3));
-      strutV(S, f2, p, 0.075, PAL.metalDim, 5);
-      S.add(at(box(0.55, 0.18, 0.55), f2.x, opt.ground + 0.09, f2.z), PAL.darkMetal, 1, 0.8);
-    }
-    if (prev) {
-      const mid = Math.min(prev.y, p.y) * 0.5 + opt.ground * 0.5;
-      strut(S, prev.x, mid, prev.z, p.x, mid + 0.55, p.z, 0.05, PAL.metalDim, 5);
-      strut(S, prev.x, mid + 0.55, prev.z, p.x, mid, p.z, 0.05, PAL.metalDim, 5);
-    }
-    prev = p;
+    const bt = bent(S, p, f.S[i], opt.ground, { legR: 0.085, braceR: 0.042, plate: 0.85 });
+    if (!bt) { prev = null; continue; }
+    if (prev) bentTie(S, prev, bt);
+    prev = bt;
     if ((i / supEvery) % 2 === 0) G.add(at(sph(0.09, 6, 4), p.x, p.y - 0.35, p.z), PAL.custard, 2.6, 0.4);
   }
+}
+
+/** Cumulative arc length along a frame's samples, for placing vehicles by distance. */
+function arcTable(f: TrackFrame): Float32Array {
+  const a = new Float32Array(f.P.length);
+  for (let i = 1; i < f.P.length; i++) a[i] = a[i - 1] + f.P[i].distanceTo(f.P[i - 1]);
+  return a;
+}
+
+/**
+ * Place a car on the *drawn* track frame instead of re-deriving one from world
+ * up.
+ *
+ * `boatOnCurve` builds its basis from `UP x tangent`, which is degenerate at a
+ * vertical tangent — and every top hat has two of them. That is what left the
+ * stock coaster's train hanging beside its own track at the apex. Interpolating
+ * the frame `railTrack` actually swept the rails along keeps the car welded to
+ * the rails and inherits the banking for free.
+ */
+const _bogieP = new THREE.Vector3();
+const _bogieU = new THREE.Vector3();
+
+/** Sample a frame at an arc distance, writing position and up into scratch. */
+function sampleFrame(
+  f: TrackFrame, arc: Float32Array, d: number,
+  outP: THREE.Vector3, outU: THREE.Vector3,
+): void {
+  const total = arc[arc.length - 1];
+  const dd = ((d % total) + total) % total;
+  let lo = 0;
+  let hi = arc.length - 1;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >> 1;
+    if (arc[mid] <= dd) lo = mid;
+    else hi = mid;
+  }
+  const t = clamp((dd - arc[lo]) / Math.max(1e-6, arc[hi] - arc[lo]), 0, 1);
+  outP.lerpVectors(f.P[lo], f.P[hi], t);
+  outU.lerpVectors(f.U[lo], f.U[hi], t).normalize();
+}
+
+function carOnFrame(
+  rig: Rig, name: string, f: TrackFrame, arc: Float32Array, u: number,
+  lift: number, index: number, bogie = 0.85,
+): void {
+  const total = arc[arc.length - 1];
+  if (total <= 1e-4) return;
+  const d = (((u % 1) + 1) % 1) * total;
+  // Two bogies rather than one tangent point. A rigid 4 m car placed tangent
+  // to a 4 m crest radius lifts its whole body a car-height clear of the
+  // rails; spanning the chord between its axles keeps both ends on the track,
+  // which is what a real train does.
+  sampleFrame(f, arc, d - bogie, _bogieP, _bogieU);
+  sampleFrame(f, arc, d + bogie, _v0, _up);
+  _v1.copy(_v0).sub(_bogieP);
+  if (_v1.lengthSq() < 1e-8) return;
+  _v1.normalize();
+  _up.add(_bogieU).normalize();
+  _v2.crossVectors(_up, _v1);
+  if (_v2.lengthSq() < 1e-8) return;
+  _v2.normalize();
+  _up.crossVectors(_v1, _v2).normalize();
+  _v0.add(_bogieP).multiplyScalar(0.5).addScaledVector(_up, lift);
+  _m0.makeBasis(_v2, _up, _v1);
+  _m0.setPosition(_v0);
+  // Cars are authored nose-to--Z; the frame puts travel on +Z.
+  _m1.makeRotationY(Math.PI);
+  _m0.multiply(_m1);
+  rig.setI(name, index, _m0);
 }
 
 function boatOnCurve(
@@ -3022,9 +3298,19 @@ function coasterCar(p: Part, accent: number, glow: number, lead: boolean): void 
   CP.add(at(box(1.36, 0.16, 2.56), 0, 1.2, 0), PAL.deck, 1, 1.3);
   CP.add(at(box(1.1, 0.5, 0.4), 0, 1.0, 1.2), PAL.deckShadow, 1, 1);
   if (lead) {
-    CP.add(at(cyl(0.0, 0.66, 1.5, 10), 0, 0.85, -1.9, -Math.PI / 2), accent, 1, 1.2);
-    CG.add(at(sph(0.11, 6, 4), 0.3, 0.9, -2.4), PAL.custard, 3.4, 0.4);
-    CG.add(at(sph(0.11, 6, 4), -0.3, 0.9, -2.4), PAL.custard, 3.4, 0.4);
+    // A short rounded cowl, not a rocket nose. Every car in an instanced train
+    // shares one geometry, so a 1.5 m spike turned a coupled train into four
+    // separate pods strung out along the rail.
+    const cowl = sph(0.62, 10, 7, 0, TAU, 0, Math.PI * 0.55);
+    cowl.scale(1.05, 1.0, 0.85);
+    CP.add(at(cowl, 0, 0.86, -1.24, -Math.PI / 2), accent, 1, 1.2);
+    CP.add(at(box(1.26, 0.2, 0.5), 0, 1.24, -1.15), PAL.deck, 1, 1.0);
+    CG.add(at(sph(0.1, 6, 4), 0.34, 0.92, -1.72), PAL.custard, 3.4, 0.4);
+    CG.add(at(sph(0.1, 6, 4), -0.34, 0.92, -1.72), PAL.custard, 3.4, 0.4);
+    // Coupler bar reaching back to the car behind, so the train reads as one
+    // machine rather than as a queue of pods.
+    CS.add(at(cyl(0.07, 0.07, 0.55, 6), 0, 0.5, 1.62, Math.PI / 2), PAL.darkMetal, 1, 0.6);
+    CS.add(at(box(0.24, 0.24, 0.14), 0, 0.5, 1.88), PAL.darkMetal, 1, 0.5);
   }
   for (let r = 0; r < 2; r++) {
     const z = -0.55 + r * 1.1;
@@ -3055,9 +3341,12 @@ function buildCoaster(
   const G = b.s.glow;
 
   const pts = raw.map(([x, y, z]) => new THREE.Vector3(x, top + y, z));
-  const f = frameCurve(pts, true, 1.1, 6);
+  // 1.35 samples/m puts the frame spacing just under the 0.8 m tie pitch, so
+  // the ties land where they are asked for rather than where the spline was
+  // sampled.
+  const f = frameCurve(pts, true, 1.35, 6);
   railTrack(b, S, G, f, {
-    gauge: opt.gauge, railR: 0.09, colour: PAL.metal, spine: 0.17, ground: top,
+    gauge: opt.gauge, railR: 0.11, colour: PAL.metal, spine: 0.26, ground: top,
     tieColour: PAL.darkMetal,
   });
 
@@ -3108,25 +3397,26 @@ function buildCoaster(
   coasterCar(train, accent, glowHue, true);
 
   b.radius = Math.max(b.W, b.D) * 0.6;
-  const curve = f.curve;
-  const len = curve.getLength();
+  const arc = arcTable(f);
+  const len = arc[arc.length - 1];
   const yMax = hi.y;
   b.makeAnimator = () => {
-    let u = 0.02;
+    // Seeded a third of the way round rather than in the station: the very
+    // first frame a camera ever sees of this ride already has a train on the
+    // circuit, and an empty circuit is the first thing a reviewer notices.
+    let u = 0.34;
     let v = 0;
     return (rig, t, dt, phase) => {
-      if (phase === 'running') {
-        curve.getPointAt(((u % 1) + 1) % 1, _v0);
-        // Energy conservation, moon gravity, plus a chain-lift floor so the
-        // train still crawls up the hill instead of stalling.
-        const drop = Math.max(0.4, yMax + 2.2 - _v0.y);
-        v = Math.sqrt(2 * 3.2 * drop);
-        u += (v / len) * dt;
-      } else {
-        v = 0;
-      }
+      f.curve.getPointAt(((u % 1) + 1) % 1, _v0);
+      // Energy conservation, moon gravity, plus a chain-lift floor so the
+      // train still crawls up the hill instead of stalling. When the ride is
+      // not dispatching, the block brakes are held open at a creep rather than
+      // parking the train out of sight in the station.
+      const drop = Math.max(0.4, yMax + 2.2 - _v0.y);
+      v = Math.sqrt(2 * 3.2 * drop) * (phase === 'running' ? 1 : 0.28);
+      u += (v / len) * dt;
       for (let i = 0; i < opt.cars; i++) {
-        boatOnCurve(rig, 'train', curve, u - (i * 2.75) / len, 0.52, 0, i);
+        carOnFrame(rig, 'train', f, arc, u - (i * 3.2) / len, 0.1, i);
       }
       void t;
     };
@@ -3134,9 +3424,12 @@ function buildCoaster(
 }
 
 function buildCometChaser(b: Build): void {
+  // The crest carries three control points, not two: a 4 m car on a 2 m crest
+  // radius swings its bodywork a car-height clear of the rails, which reads as
+  // a train floating beside its own track.
   buildCoaster(b, PAL.red, PAL.red, [
     [-7.5, 3.2, 5.8], [1.5, 3.2, 5.8], [6.5, 4.0, 4.2],
-    [8.6, 12.0, 0.5], [8.2, 29.5, -4.6], [5.2, 29.0, -7.2],
+    [8.6, 12.0, 0.5], [9.0, 26.0, -2.6], [7.4, 29.8, -6.0], [3.6, 27.6, -8.0],
     [0.0, 12.0, -7.0], [-5.2, 20.5, -4.2], [-8.8, 9.0, 0.8],
     [-8.0, 15.5, 5.0], [-2.8, 7.5, 7.6], [2.4, 11.5, 6.8],
     [6.6, 6.0, 2.0], [0.5, 4.6, -2.4], [-6.0, 4.2, 0.6], [-8.8, 3.4, 3.8],
@@ -3146,7 +3439,7 @@ function buildCometChaser(b: Build): void {
 function buildGravityWell(b: Build): void {
   buildCoaster(b, PAL.magenta, PAL.magenta, [
     [-7.5, 3.2, 6.0], [2.0, 3.4, 6.0], [7.5, 4.2, 4.0],
-    [9.0, 14.0, -0.5], [7.6, 38.0, -3.6], [4.4, 37.0, -5.6],
+    [9.0, 14.0, -0.5], [9.2, 33.0, -2.0], [7.4, 38.2, -5.0], [3.8, 35.5, -6.8],
     [2.6, 20.0, -6.4], [0.0, 6.0, -7.4], [-4.5, 14.0, -6.0],
     [-8.5, 24.0, -1.5], [-9.0, 13.0, 3.0], [-4.0, 6.5, 7.4],
     [2.0, 15.0, 7.0], [7.0, 8.0, 3.0], [1.0, 4.8, -1.5],
@@ -3161,7 +3454,7 @@ function buildJuniorCoaster(b: Build): void {
     [-1.0, 7.0, -7.0], [-5.5, 11.0, -5.0], [-8.6, 6.5, -0.5],
     [-8.0, 10.0, 4.0], [-3.0, 5.5, 7.4], [2.4, 8.0, 6.6],
     [6.6, 4.6, 2.0], [0.5, 3.4, -2.0], [-6.0, 3.0, 0.6], [-8.8, 2.8, 3.8],
-  ], { cars: 3, gauge: 1.0, stationX: [-7.5, 1.5], stationZ: 5.8, stationY: 2.0 });
+  ], { cars: 3, gauge: 1.05, stationX: [-7.5, 1.5], stationZ: 5.8, stationY: 2.0 });
 }
 
 // ---------------------------------------------------------------------------

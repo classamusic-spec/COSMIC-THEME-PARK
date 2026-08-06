@@ -51,8 +51,23 @@
  *
  * Shadows are opted in by name: `LightingSystem` owns the shadow policy and
  * force-sets `castShadow` on a 2 Hz traverse, and its `NEVER_CAST` list matches
- * the `billboard.` and `bubble.` prefixes — which is exactly why the mid, far
- * and bubble meshes carry those prefixes and the near parts do not.
+ * the `billboard.`, `decal.` and `bubble.` prefixes.
+ *
+ * Every tier of the character casts. The mid and far tiers used to be named
+ * `billboard.crowd.*`, which opted the entire crowd past 62 m *out* of the
+ * shadow map — and since the game is framed from 95–165 m, that meant the whole
+ * visible crowd was shadowless while the drop tower beside it threw a crisp
+ * one. They are welded solid geometry, not billboards, and they are one
+ * instanced draw each in the shadow pass, so they are named `crowd.mid` /
+ * `crowd.far` and they cast like everything else.
+ *
+ * A cast shadow alone still does not *ground* a character: the sun's shadow map
+ * is fitted to a 320 m radius, at which texel size a 1.7 m figure produces no
+ * resolvable contact under its own boots. So every visible character, at every
+ * LOD, also writes one instance of `decal.crowd.contact` — a 12-segment disc
+ * with a radial-falloff alpha, black at 0.42, lying 15 mm off the deck. That is
+ * the ambient-occlusion contact patch, and it is what stops the crowd reading as
+ * decals stuck on the path.
  */
 import * as THREE from 'three';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
@@ -97,6 +112,38 @@ const HELMET_R = 0.255;
 const SHOULDER_LOCAL_Y = SHOULDER_Y - HIP_Y;
 const NECK_LOCAL_Y = NECK_Y - HIP_Y;
 
+/**
+ * Head-to-body scale exponent.
+ *
+ * A guest's `look.scale` comes from the archetype table in `Flavour.ts` — 0.68
+ * to 0.78 for a child, ~1.02 for an adult. Applying it as one uniform scalar to
+ * the whole character produces a *miniature adult*: identical proportions,
+ * identical head-to-height ratio, a tiny helmet. Real children are big-headed,
+ * and that ratio is the entire silhouette read at any distance where you cannot
+ * see a face.
+ *
+ * So the body and legs keep `scale` and the head is driven by `scale ^ 0.45`:
+ *
+ *   scale 0.72 (child)  -> head 0.86   — 1.20x the body's share
+ *   scale 0.95 (teen)   -> head 0.98
+ *   scale 1.02 (adult)  -> head 1.01   — essentially unchanged
+ *
+ * which is exactly the caricature a seven-year-old draws, and it makes a child
+ * unmistakable in a crowd photographed from 120 m.
+ */
+const HEAD_EXP = 0.45;
+
+/**
+ * Pivot the mid/far vertex shader grows the head around, in geometry-local
+ * space (those geometries are authored around the hip and then shifted by
+ * -HIP_Y). It is the neck, so the same growth the near tier gets from its head
+ * matrix falls out of the merged form.
+ */
+const HEAD_PIVOT_LOCAL_Y = NECK_Y - HIP_Y;
+/** Below this the merged form is body; above it, head. */
+const HEAD_BLEND_LO = 0.42;
+const HEAD_BLEND_HI = 0.56;
+
 // ---------------------------------------------------------------------------
 // LOD + budget
 // ---------------------------------------------------------------------------
@@ -126,6 +173,18 @@ const MAX_BUBBLES = 12;
 /** Near tier is the expensive one; anything past this is demoted to mid. */
 const NEAR_CAP = 420;
 const STAFF_CAP = 96;
+/**
+ * Roughly a fifth of the crowd is carrying something. Enough that a wide shot
+ * always has several in it; few enough that it reads as "some people bought a
+ * balloon", not as a uniform issue.
+ */
+const GUEST_PROP_RATE = 0.18;
+/** Guest props only exist on the near tier, which is itself capped. */
+const GUEST_PROP_CAP = 200;
+/** Radius of the contact patch at scale 1, in metres. */
+const CONTACT_R = 0.42;
+/** Lift off the deck. Small enough to read as contact, large enough not to z-fight. */
+const CONTACT_LIFT = 0.015;
 /** Sized for the `ultra` preset plus staff, so a quality change never truncates. */
 const CROWD_CAP = 1600;
 
@@ -144,6 +203,8 @@ const _arm = new THREE.Matrix4();
 const _v = new THREE.Vector3();
 const _v2 = new THREE.Vector3();
 const _q = new THREE.Quaternion();
+/** Identity — the contact patch is a disc, so it never needs to be oriented. */
+const _idQ = new THREE.Quaternion();
 const _e = new THREE.Euler();
 const _s = new THREE.Vector3();
 const _one = new THREE.Vector3(1, 1, 1);
@@ -269,6 +330,21 @@ function weld(parts: THREE.BufferGeometry[], name: string): THREE.BufferGeometry
 
 function sphere(r: number, w: number, h: number): THREE.SphereGeometry {
   return new THREE.SphereGeometry(r, w, h);
+}
+
+/**
+ * Tag every vertex of a geometry with a variant index.
+ *
+ * The three guest-carried props are merged into *one* geometry and selected in
+ * the vertex shader, so the whole "some guests carry something" feature costs a
+ * single draw call instead of three. `mergeGeometries` requires matching
+ * attribute sets, so this runs on all of them.
+ */
+function tagVariant(geo: THREE.BufferGeometry, v: number): THREE.BufferGeometry {
+  const n = (geo.attributes.position as THREE.BufferAttribute).count;
+  const data = new Float32Array(n).fill(v);
+  geo.setAttribute('aVariant', new THREE.BufferAttribute(data, 1));
+  return geo;
 }
 
 // ---------------------------------------------------------------------------
@@ -700,6 +776,148 @@ function buildProp(role: StaffRole): THREE.BufferGeometry {
 }
 
 // ---------------------------------------------------------------------------
+// Guest-carried props
+//
+// `buildProp` above is keyed on `StaffRole`, so before this every single guest
+// in the park walked around empty-handed and the crowd had exactly one
+// silhouette. These three are authored in *hip-local* space (origin at the hip
+// pivot, +Y up) rather than around a glove, so they ride the body matrix
+// directly: they keep the walk bob and the character's facing without inheriting
+// the arm swing, which is what a balloon on a string and a shoulder flag
+// actually do. One matrix write, no extra maths in the hot loop.
+// ---------------------------------------------------------------------------
+
+/** 0 balloon, 1 food tray, 2 backpack flag. Order matters — it is the shader's selector. */
+const GUEST_PROP_COUNT = 3;
+
+function buildGuestProps(): THREE.BufferGeometry {
+  const all: THREE.BufferGeometry[] = [];
+
+  // --- 0. balloon on a string --------------------------------------------
+  // The one prop that changes the *skyline* of a crowd, and only if it clears
+  // the helmet: the dome tops out at NECK_Y + 0.12 + HELMET_R = 1.68 m, so the
+  // balloon sits at 2.05 m with its underside at 1.79 m. Anything lower is
+  // swallowed by the head from three quarters of the compass, which is exactly
+  // what the first pass got wrong.
+  {
+    const parts: THREE.BufferGeometry[] = [];
+    // Base at the glove (0.645 m), top at the knot. Tilted so the balloon rides
+    // outboard of the shoulder rather than directly over the helmet.
+    const string = new THREE.CylinderGeometry(0.013, 0.013, 1.19, 4);
+    string.rotateZ(-0.084);
+    string.translate(0.350, 1.255, -0.010);
+    parts.push(stamp(string, M_WHITE, 2));
+    const balloon = sphere(1, 9, 7);
+    balloon.scale(0.235, 0.265, 0.235);
+    balloon.translate(0.400, 2.050, -0.010);
+    parts.push(stamp(balloon, M_ACCENT, 2));
+    // The knot: without it the string reads as a wire spot-welded to a ball.
+    const knot = new THREE.ConeGeometry(0.050, 0.080, 6);
+    knot.rotateX(Math.PI);
+    knot.translate(0.400, 1.815, -0.010);
+    parts.push(stamp(knot, M_ACCENT, 1));
+    all.push(tagVariant(weld(parts, 'crowd.guestProp.balloon'), 0));
+  }
+
+  // --- 1. food tray -------------------------------------------------------
+  // Carried two-handed at waist height, in front. Reads as "this park sells
+  // things and people are buying them", which no other prop in the park says.
+  {
+    const parts: THREE.BufferGeometry[] = [];
+    // Carried at the glove line (0.645 m) and pushed out in front of the belly,
+    // which at its widest is 0.24 m — so 0.34 m of Z clears it with daylight.
+    const tray = new THREE.BoxGeometry(0.420, 0.030, 0.300);
+    tray.translate(0, 0.700, 0.340);
+    parts.push(stamp(tray, M_WHITE, 3));
+    const lip = new THREE.BoxGeometry(0.420, 0.052, 0.032);
+    lip.translate(0, 0.724, 0.478);
+    parts.push(stamp(lip, M_ACCENT, 2));
+    const cup = new THREE.CylinderGeometry(0.060, 0.048, 0.160, 7);
+    cup.translate(-0.120, 0.795, 0.325);
+    parts.push(stamp(cup, M_ACCENT, 2));
+    const lid = new THREE.CylinderGeometry(0.066, 0.066, 0.026, 7);
+    lid.translate(-0.120, 0.886, 0.325);
+    parts.push(stamp(lid, M_WHITE, 2));
+    const food = sphere(1, 6, 5);
+    food.scale(0.102, 0.076, 0.088);
+    food.translate(0.100, 0.762, 0.340);
+    parts.push(stamp(food, [0, 0, 0.62, 0.16], 2));
+    all.push(tagVariant(weld(parts, 'crowd.guestProp.tray'), 1));
+  }
+
+  // --- 2. backpack-mounted pennant ---------------------------------------
+  // A souvenir flag clipped to the life-support pack. Tall, thin and warm —
+  // it breaks the helmet line upward the way bunting breaks a roofline, and it
+  // is the cheapest motion cue in a still frame because it leans with the bob.
+  {
+    const parts: THREE.BufferGeometry[] = [];
+    // Clipped to the pack and raked back, so the pennant flies above and behind
+    // the helmet line rather than hiding behind the shoulders.
+    const pole = new THREE.CylinderGeometry(0.016, 0.013, 1.50, 4);
+    pole.rotateX(-0.14);
+    pole.translate(-0.150, 1.120, -0.330);
+    parts.push(stamp(pole, M_DARK, 2));
+    // A shallow wedge rather than a plane: a zero-thickness flag disappears
+    // whenever the guest turns side-on, which is most of the time.
+    const cloth = new THREE.BoxGeometry(0.340, 0.210, 0.020);
+    cloth.rotateY(0.22);
+    cloth.translate(-0.335, 1.620, -0.400);
+    parts.push(stamp(cloth, M_ACCENT, 2));
+    const cloth2 = new THREE.BoxGeometry(0.220, 0.100, 0.018);
+    cloth2.rotateY(0.22);
+    cloth2.translate(-0.278, 1.468, -0.379);
+    parts.push(stamp(cloth2, M_SUIT, 2));
+    const finial = sphere(0.034, 5, 4);
+    finial.translate(-0.150, 1.900, -0.442);
+    parts.push(stamp(finial, [0, 0, 0.05, 0.34], 1));
+    all.push(tagVariant(weld(parts, 'crowd.guestProp.flag'), 2));
+  }
+
+  const geo = weld(all, 'crowd.guestProps');
+  geo.translate(0, -HIP_Y, 0);
+  return geo;
+}
+
+// ---------------------------------------------------------------------------
+// Contact patch
+// ---------------------------------------------------------------------------
+
+/**
+ * Radial-falloff alpha for the grounding decal.
+ *
+ * Not a hard disc and not a linear ramp: an occlusion patch under a pair of
+ * boots is dense in the middle and dies quickly, so the profile is biased dark
+ * in the core (`pow 1.6` on the falloff) and taken to zero well before the rim
+ * so there is never a visible circular edge on the deck.
+ */
+function makeContactTexture(): THREE.DataTexture {
+  const size = 64;
+  const data = new Uint8Array(size * size * 4);
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const dx = ((x + 0.5) / size) * 2 - 1;
+      const dy = ((y + 0.5) / size) * 2 - 1;
+      const r = Math.sqrt(dx * dx + dy * dy);
+      const f = Math.pow(clamp(1 - r, 0, 1), 1.6);
+      const i = (y * size + x) * 4;
+      data[i] = 0;
+      data[i + 1] = 0;
+      data[i + 2] = 0;
+      data[i + 3] = Math.round(255 * f);
+    }
+  }
+  const tex = new THREE.DataTexture(data, size, size, THREE.RGBAFormat);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.minFilter = THREE.LinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.generateMipmaps = false;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+// ---------------------------------------------------------------------------
 // Materials
 // ---------------------------------------------------------------------------
 
@@ -731,16 +949,24 @@ varying float vPhase;
  * `aMask.b` is a flat grey *level*, not a weight, so a value of 0.05 gives a
  * near-black visor and 0.92 a white boot without needing a fourth colour.
  */
-function injectMask(m: THREE.MeshStandardMaterial, cacheKey: string): void {
+function injectMask(
+  m: THREE.MeshStandardMaterial,
+  cacheKey: string,
+  /** Extra attribute declarations, prepended to the vertex shader. */
+  extraDecl = '',
+  /** Extra object-space vertex code, run after `transformed` is initialised. */
+  extraVert = '',
+): void {
   m.onBeforeCompile = (shader) => {
     shader.uniforms.uCrowdTime = uTime;
-    shader.vertexShader = VERT_HEAD + shader.vertexShader.replace(
+    shader.vertexShader = VERT_HEAD + extraDecl + shader.vertexShader.replace(
       '#include <begin_vertex>',
       `#include <begin_vertex>
   vMask = aMask;
   vSuitC = aSuit;
   vAccentC = aAccent;
-  vPhase = aPhase;`,
+  vPhase = aPhase;
+${extraVert}`,
     );
     shader.fragmentShader = FRAG_HEAD + shader.fragmentShader
       .replace(
@@ -769,6 +995,83 @@ function makeSuitMaterial(): THREE.MeshStandardMaterial {
   injectMask(m, 'cosmic-crowd-suit');
   return m;
 }
+
+/**
+ * Suit material for the mid and far tiers.
+ *
+ * Those two tiers are single welded forms, so the head cannot be given its own
+ * matrix the way the near tier's is — and the near tier only covers the first
+ * 62 m, while the game is framed from 95–165 m. Without this the big-headed
+ * child read would exist only in close-ups and every wide shot would go back to
+ * a field of identical proportions. So the same `scale ^ 0.45` head growth is
+ * applied on the GPU, about the neck, blended in over the collar so there is no
+ * step at the seam. One extra float per instance; no extra draw call.
+ */
+function makeLodMaterial(): THREE.MeshStandardMaterial {
+  const m = (getMaterial('guestSuit') as THREE.MeshStandardMaterial).clone();
+  m.name = 'crowd.suitLod';
+  m.roughness = 0.68;
+  m.envMapIntensity = 0.95;
+  injectMask(
+    m,
+    'cosmic-crowd-lod',
+    LOD_HEAD_DECL,
+    LOD_HEAD_VERT,
+  );
+  return m;
+}
+
+/**
+ * Guest-carried props: one geometry holding all three variants, with everything
+ * that is not the instance's variant collapsed to a degenerate point. Costs one
+ * draw call for the whole feature.
+ */
+function makeGuestPropMaterial(): THREE.MeshStandardMaterial {
+  const m = (getMaterial('guestSuit') as THREE.MeshStandardMaterial).clone();
+  m.name = 'crowd.guestProp';
+  m.roughness = 0.62;
+  m.envMapIntensity = 0.95;
+  injectMask(
+    m,
+    'cosmic-crowd-guestprop',
+    PROP_PICK_DECL,
+    PROP_PICK_VERT,
+  );
+  return m;
+}
+
+/**
+ * Depth material twin for a tier whose vertex shader moves geometry.
+ *
+ * The shadow pass does not use the object's own material, so any vertex-stage
+ * transform has to be repeated here or the shadow disagrees with the thing
+ * casting it. For the guest props that is not cosmetic: without it every guest
+ * would cast the shadow of all three props at once.
+ */
+function makeDepthTwin(decl: string, body: string, cacheKey: string): THREE.MeshDepthMaterial {
+  const m = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking });
+  m.onBeforeCompile = (shader) => {
+    shader.vertexShader = decl + shader.vertexShader.replace(
+      '#include <begin_vertex>',
+      `#include <begin_vertex>\n${body}`,
+    );
+  };
+  m.customProgramCacheKey = () => cacheKey;
+  return m;
+}
+
+const LOD_HEAD_DECL = 'attribute float aHeadK;\n';
+const PROP_PICK_DECL = 'attribute float aVariant;\nattribute float aPick;\n';
+
+const LOD_HEAD_VERT = `  {
+    float hw = smoothstep( ${HEAD_BLEND_LO.toFixed(3)}, ${HEAD_BLEND_HI.toFixed(3)}, transformed.y );
+    float hk = mix( 1.0, aHeadK, hw );
+    transformed.x *= hk;
+    transformed.z *= hk;
+    transformed.y = ${HEAD_PIVOT_LOCAL_Y.toFixed(4)} + ( transformed.y - ${HEAD_PIVOT_LOCAL_Y.toFixed(4)} ) * hk;
+  }`;
+
+const PROP_PICK_VERT = '  if ( abs( aVariant - aPick ) > 0.5 ) transformed = vec3( 0.0 );';
 
 function makeHelmetMaterial(): THREE.MeshStandardMaterial {
   const m = (getMaterial('paintedMetal') as THREE.MeshStandardMaterial).clone();
@@ -853,6 +1156,11 @@ class Part {
   private readonly suit: THREE.InstancedBufferAttribute;
   private readonly accent: THREE.InstancedBufferAttribute;
   private readonly phase: THREE.InstancedBufferAttribute;
+  /**
+   * Optional fourth per-instance float. `headK` feeds the mid/far head-growth
+   * shader; `pick` selects which of the merged guest props is drawn.
+   */
+  private readonly extra: THREE.InstancedBufferAttribute | null = null;
   private readonly owner: Int32Array;
   private n = 0;
   private dirty = false;
@@ -864,6 +1172,7 @@ class Part {
     name: string,
     /** The visor reads its tint from the faceplate colour, not the suit. */
     private readonly tint: 'suit' | 'visor' = 'suit',
+    private readonly extraKind: 'headK' | 'pick' | null = null,
   ) {
     this.mesh = new THREE.InstancedMesh(geo, mat, capacity);
     this.mesh.name = name;
@@ -877,6 +1186,10 @@ class Part {
     geo.setAttribute('aSuit', this.suit);
     geo.setAttribute('aAccent', this.accent);
     geo.setAttribute('aPhase', this.phase);
+    if (extraKind) {
+      this.extra = new THREE.InstancedBufferAttribute(new Float32Array(capacity), 1);
+      geo.setAttribute(extraKind === 'headK' ? 'aHeadK' : 'aPick', this.extra);
+    }
     this.owner = new Int32Array(capacity).fill(-1);
   }
 
@@ -899,6 +1212,9 @@ class Part {
       else this.suit.setXYZ(i, a.suitR, a.suitG, a.suitB);
       this.accent.setXYZ(i, a.accR, a.accG, a.accB);
       this.phase.setX(i, a.seed);
+      if (this.extra) {
+        this.extra.setX(i, this.extraKind === 'headK' ? a.headK : a.prop);
+      }
       this.dirty = true;
     }
     this.n = i + 1;
@@ -913,8 +1229,66 @@ class Part {
       this.suit.needsUpdate = true;
       this.accent.needsUpdate = true;
       this.phase.needsUpdate = true;
+      if (this.extra) this.extra.needsUpdate = true;
       this.dirty = false;
     }
+  }
+
+  dispose(): void {
+    this.mesh.geometry.dispose();
+    this.mesh.dispose();
+  }
+}
+
+/**
+ * The contact patch batch.
+ *
+ * Deliberately not a `Part`: it carries no per-instance colour, it is one
+ * unlit disc, and it has to stay the cheapest thing in the file because every
+ * visible character in the park writes one every frame regardless of tier.
+ */
+class ContactPart {
+  readonly mesh: THREE.InstancedMesh;
+  private n = 0;
+  private readonly cap: number;
+
+  constructor(mat: THREE.Material, capacity: number) {
+    this.cap = capacity;
+    // 12 segments: 12 triangles. At the sizes this is ever drawn (0.84 m across,
+    // seen from 40 m up) the polygon edge is well under a pixel.
+    const geo = new THREE.CircleGeometry(1, 12);
+    geo.rotateX(-Math.PI / 2);
+    geo.name = 'crowd.contact';
+    this.mesh = new THREE.InstancedMesh(geo, mat, capacity);
+    // `decal.` is in the lighting system's NEVER_CAST list, which is what we
+    // want: the patch *is* the shadow, it must not throw one of its own.
+    this.mesh.name = 'decal.crowd.contact';
+    this.mesh.frustumCulled = false;
+    this.mesh.castShadow = false;
+    this.mesh.receiveShadow = false;
+    // Under the crowd, over the deck, below the thought bubbles.
+    this.mesh.renderOrder = 2;
+    this.mesh.count = 0;
+    this.mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  }
+
+  begin(): void {
+    this.n = 0;
+  }
+
+  add(x: number, y: number, z: number, r: number): void {
+    if (this.n >= this.cap) return;
+    _v.set(x, y + CONTACT_LIFT, z);
+    _s.set(r, 1, r);
+    _local.compose(_v, _idQ, _s);
+    this.mesh.setMatrixAt(this.n, _local);
+    this.n += 1;
+  }
+
+  end(): void {
+    this.mesh.count = this.n;
+    this.mesh.visible = this.n > 0;
+    if (this.n > 0) this.mesh.instanceMatrix.needsUpdate = true;
   }
 
   dispose(): void {
@@ -932,6 +1306,14 @@ interface Actor {
   key: number;
   seed: number;
   scale: number;
+  /**
+   * Head scale *relative to the body*, i.e. `scale ^ HEAD_EXP / scale`. The near
+   * tier multiplies it into the head matrix; the mid/far tiers hand it to the
+   * shader. A child lands near 1.2, an adult near 1.0.
+   */
+  headK: number;
+  /** Which guest prop this character carries: 0..2, or -1 for none. */
+  prop: number;
   suitR: number; suitG: number; suitB: number;
   accR: number; accG: number; accB: number;
   visR: number; visG: number; visB: number;
@@ -1011,8 +1393,13 @@ export class CrowdRenderSystem implements System {
   private group = new THREE.Group();
 
   private suitMat!: THREE.MeshStandardMaterial;
+  private lodMat!: THREE.MeshStandardMaterial;
   private helmetMat!: THREE.MeshStandardMaterial;
   private visorMat!: THREE.MeshPhysicalMaterial;
+  private guestPropMat!: THREE.MeshStandardMaterial;
+  private contactMat!: THREE.MeshBasicMaterial;
+  private contactTex!: THREE.DataTexture;
+  private depthTwins: THREE.MeshDepthMaterial[] = [];
 
   private pBody!: Part;
   private pHelmet!: Part;
@@ -1021,6 +1408,8 @@ export class CrowdRenderSystem implements System {
   private pArm!: Part;
   private pMid!: Part;
   private pFar!: Part;
+  private pGuestProp!: Part;
+  private pContact!: ContactPart;
   private props = new Map<StaffRole, Part>();
 
   private actors = new Map<number, Actor>();
@@ -1052,8 +1441,10 @@ export class CrowdRenderSystem implements System {
     ctx.world.add(this.group);
 
     this.suitMat = makeSuitMaterial();
+    this.lodMat = makeLodMaterial();
     this.helmetMat = makeHelmetMaterial();
     this.visorMat = makeVisorMaterial();
+    this.guestPropMat = makeGuestPropMaterial();
 
     const cap = CROWD_CAP;
     const near = Math.min(cap, NEAR_CAP);
@@ -1063,14 +1454,47 @@ export class CrowdRenderSystem implements System {
     this.pVisor = new Part(buildVisor(), this.visorMat, near, 'crowd.visor', 'visor');
     this.pLeg = new Part(buildLeg(), this.suitMat, near * 2, 'crowd.leg');
     this.pArm = new Part(buildArm(), this.suitMat, near * 2, 'crowd.arm');
-    // Prefixed `billboard.` so the lighting system's shadow policy leaves these
-    // tiers out of the shadow map — see the file header.
-    this.pMid = new Part(buildMid(), this.suitMat, cap, 'billboard.crowd.mid');
-    this.pFar = new Part(buildFar(), this.suitMat, cap, 'billboard.crowd.far');
+    // NOT prefixed `billboard.`. These are welded solid geometry and one
+    // instanced draw each in the shadow pass, and naming them as billboards was
+    // opting the entire crowd past 62 m out of the shadow map — see the header.
+    this.pMid = new Part(buildMid(), this.lodMat, cap, 'crowd.mid', 'suit', 'headK');
+    this.pFar = new Part(buildFar(), this.lodMat, cap, 'crowd.far', 'suit', 'headK');
+    this.pGuestProp = new Part(
+      buildGuestProps(), this.guestPropMat, GUEST_PROP_CAP, 'crowd.guestProps', 'suit', 'pick',
+    );
 
-    for (const p of [this.pBody, this.pHelmet, this.pVisor, this.pLeg, this.pArm, this.pMid, this.pFar]) {
+    // The shadow pass runs its own depth material, so the two tiers whose vertex
+    // shader moves geometry need a matching twin or their shadows disagree with
+    // them. For the props that is the difference between one balloon and three.
+    const lodDepth = makeDepthTwin(LOD_HEAD_DECL, LOD_HEAD_VERT, 'cosmic-crowd-lod-depth');
+    const propDepth = makeDepthTwin(PROP_PICK_DECL, PROP_PICK_VERT, 'cosmic-crowd-guestprop-depth');
+    this.pMid.mesh.customDepthMaterial = lodDepth;
+    this.pFar.mesh.customDepthMaterial = lodDepth;
+    this.pGuestProp.mesh.customDepthMaterial = propDepth;
+    this.depthTwins.push(lodDepth, propDepth);
+
+    this.contactTex = makeContactTexture();
+    this.contactMat = new THREE.MeshBasicMaterial({
+      map: this.contactTex,
+      color: 0x000000,
+      transparent: true,
+      opacity: 0.42,
+      depthWrite: false,
+      depthTest: true,
+      blending: THREE.NormalBlending,
+      side: THREE.FrontSide,
+      toneMapped: false,
+    });
+    this.contactMat.name = 'decal.crowd.contact';
+    this.pContact = new ContactPart(this.contactMat, cap);
+
+    for (const p of [
+      this.pBody, this.pHelmet, this.pVisor, this.pLeg, this.pArm,
+      this.pMid, this.pFar, this.pGuestProp,
+    ]) {
       this.group.add(p.mesh);
     }
+    this.group.add(this.pContact.mesh);
 
     for (const role of ['janitor', 'mechanic', 'entertainer', 'security'] as StaffRole[]) {
       const part = new Part(buildProp(role), this.suitMat, STAFF_CAP, `crowd.prop.${role}`);
@@ -1285,6 +1709,8 @@ varying float vAlpha;
     this.pArm.begin();
     this.pMid.begin();
     this.pFar.begin();
+    this.pGuestProp.begin();
+    this.pContact.begin();
     for (const p of this.props.values()) p.begin();
 
     // A real frame can be long (tab restore, a heavy build step); clamp so the
@@ -1313,6 +1739,8 @@ varying float vAlpha;
     this.pArm.end();
     this.pMid.end();
     this.pFar.end();
+    this.pGuestProp.end();
+    this.pContact.end();
     for (const p of this.props.values()) p.end();
 
     this.updateBubbles(step, camera, cx, cy, cz);
@@ -1325,7 +1753,7 @@ varying float vAlpha;
     const env = getEnvironment();
     if (env === this.env) return;
     this.env = env;
-    for (const m of [this.suitMat, this.helmetMat, this.visorMat]) {
+    for (const m of [this.suitMat, this.lodMat, this.helmetMat, this.visorMat, this.guestPropMat]) {
       m.envMap = env;
       m.needsUpdate = true;
     }
@@ -1468,6 +1896,14 @@ varying float vAlpha;
     // that the limb loops below reuse.
     _body.multiplyMatrices(_hip, _local);
 
+    // --- contact patch ------------------------------------------------------
+    // Every visible character at every tier, written from the same place as the
+    // body matrix so the two can never disagree. The sun's cast shadow says
+    // "there is a figure here and the light is over there"; this says "and its
+    // boots are touching the deck", which the shadow map physically cannot at a
+    // 320 m fit. Without it the crowd floats no matter how good the lighting is.
+    this.pContact.add(px, py, pz, CONTACT_R * a.scale);
+
     if (a.lod === 2) {
       this.pFar.add(_body, a);
       return;
@@ -1485,13 +1921,25 @@ varying float vAlpha;
       return;
     }
 
+    // --- carried prop -------------------------------------------------------
+    // Authored in hip-local space, so it rides the body matrix straight: no
+    // extra multiply, and the balloon stays upright instead of swinging with an
+    // arm. Near tier only — past 62 m the string is sub-pixel and the balloon
+    // itself is already carried by the mid form's silhouette variety.
+    if (a.prop >= 0) this.pGuestProp.add(_body, a);
+
     // --- head --------------------------------------------------------------
     const headYaw = a.lookYaw + (walking ? -sinP * 0.04 : 0);
     const headPitch = walking ? -0.03 * stride : Math.sin(seedT * 0.55) * 0.05;
     _v2.set(0, NECK_LOCAL_Y, 0);
     _e.set(headPitch, headYaw, walking ? -sinP * 0.02 : 0, 'YXZ');
     _q.setFromEuler(_e);
-    _local.compose(_v2, _q, _one);
+    // The head is the one part that does NOT inherit the body's uniform scale.
+    // `compose` is T·R·S, so scaling here grows the helmet and visor about the
+    // neck without moving the neck — which is exactly the caricature that makes
+    // a 0.72-scale guest read as a child rather than as a shrunken adult.
+    _s.setScalar(a.headK);
+    _local.compose(_v2, _q, _s);
     _head.multiplyMatrices(_body, _local);
     this.pHelmet.add(_head, a);
     this.pVisor.add(_head, a);
@@ -1615,10 +2063,21 @@ varying float vAlpha;
     const vg = clamp(0.52 + _col.g * 3.0, 0, 0.96);
     const vb = clamp(0.62 + _col.b * 3.0, 0, 1.0);
 
+    // Head-to-body ratio, resolved once per character. See HEAD_EXP.
+    const headK = Math.pow(scale, HEAD_EXP) / scale;
+
+    // Who is carrying something. Staff already carry their tool, so this is
+    // guests only; the hash is stable per guest so nobody's balloon flickers.
+    const prop = role !== null || hash2(key, 61, 0x9a11ee) >= GUEST_PROP_RATE
+      ? -1
+      : Math.min(GUEST_PROP_COUNT - 1, Math.floor(hash2(key, 67, 0x9a12ee) * GUEST_PROP_COUNT));
+
     a = {
       key,
       seed,
       scale,
+      headK,
+      prop,
       suitR: sr, suitG: sg, suitB: sb,
       accR: ar, accG: ag, accB: ab,
       visR: vr, visG: vg, visB: vb,
@@ -1804,15 +2263,25 @@ varying float vAlpha;
   // ---------------------------------------------------------------------
 
   dispose(): void {
-    for (const p of [this.pBody, this.pHelmet, this.pVisor, this.pLeg, this.pArm, this.pMid, this.pFar]) {
+    for (const p of [
+      this.pBody, this.pHelmet, this.pVisor, this.pLeg, this.pArm,
+      this.pMid, this.pFar, this.pGuestProp,
+    ]) {
       if (p) p.dispose();
     }
+    this.pContact?.dispose();
     for (const p of this.props.values()) p.dispose();
     this.props.clear();
 
     this.suitMat?.dispose();
+    this.lodMat?.dispose();
     this.helmetMat?.dispose();
     this.visorMat?.dispose();
+    this.guestPropMat?.dispose();
+    this.contactMat?.dispose();
+    this.contactTex?.dispose();
+    for (const m of this.depthTwins) m.dispose();
+    this.depthTwins.length = 0;
 
     if (this.bubbleMesh) {
       this.bubbleMesh.geometry.dispose();

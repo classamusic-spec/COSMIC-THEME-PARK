@@ -44,8 +44,26 @@ import {
 // Sun — the contract shared with the lighting system
 // ---------------------------------------------------------------------------
 
-/** Fixed compass bearing of the sun's arc. */
-const SUN_AZIMUTH = Math.PI * 0.35;
+/**
+ * Fixed compass bearing of the sun's arc.
+ *
+ * This is a *composition* constant, not an astronomical one, and it is the
+ * single number that decides whether the park has visible cast shadows.
+ *
+ * At the old 0.35pi the sun's afternoon/golden bearing was 243 degrees against
+ * a canonical camera heading of 44 degrees (`HERO_YAW` in @/engine/CameraRig) —
+ * i.e. the key sat almost directly *behind* the viewer, so every shadow in the
+ * park lay along the view axis and hid behind its own caster. Three independent
+ * reviewers reported "a 40 m ferris wheel casts nothing at noon" while the
+ * shadow map was in fact rendering it.
+ *
+ * 0.72pi puts the golden-hour bearing at 310 degrees, 94 degrees off the camera
+ * heading: the key now rakes across the frame and long shadows lay left-to-
+ * right instead of pointing at the lens. The gas giant (bearing 66 degrees,
+ * below) stays 116 degrees from the golden-hour sun, so it reads ~72% lit with
+ * its terminator on show rather than as a flat full disc.
+ */
+const SUN_AZIMUTH = Math.PI * 0.72;
 
 /**
  * Unit vector pointing at the sun for a given `state.clock.dayFraction`.

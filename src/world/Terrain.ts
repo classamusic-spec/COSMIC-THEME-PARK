@@ -5,6 +5,12 @@
  * geology scatter, one merged crystal-spire cluster set and one merged distant
  * ridge apron. Twelve draw calls for the entire moon.
  *
+ * The geology scatter — boulders, crystal shards, dust drifts and path-edge
+ * gravel — is a single 1400-instance mesh that dresses the *whole* surface,
+ * buildable pad included. It is gated per instance against `state.pathMask` and
+ * `state.occupancy`, re-evaluated whenever the park changes, so ground that has
+ * not been built on is ground rather than bare paper.
+ *
  * The surface shader height/slope-blends the procedural PBR families from
  * `@/assets/Materials` using per-vertex surface weights derived from
  * `state.surfaces`, so tiles dissolve into each other instead of showing a
@@ -57,6 +63,78 @@ const S_BASALT = surfaceIndex('basalt');
 const S_ICE = surfaceIndex('ice');
 const S_PLAZA = surfaceIndex('plaza');
 const S_WATER = surfaceIndex('water');
+
+// --- geology scatter ---------------------------------------------------------
+
+/** Hard cap on drawn scatter instances. All of them are one InstancedMesh. */
+const SCATTER_MAX = 1400;
+/**
+ * Of that cap, the share reserved for boulders / shards / drifts, split between
+ * the basin floor (where the camera lives in seven of eight shots) and the rim
+ * and uplands beyond it. Weighting the floor is deliberate: a boulder on the
+ * far rim is a sub-pixel speck, a boulder ten metres off the midway is ground.
+ */
+const ROCK_BUDGET_INNER = 340;
+const ROCK_BUDGET_OUTER = 480;
+/** Half-extent of the "inner" band: the buildable pad plus its surroundings. */
+const INNER_HALF = PARK_HALF + 24;
+/** Sample cell for the boulder pass, metres. */
+const SCATTER_CELL = 7;
+/**
+ * Sample cell for the gravel pass, metres. Much finer than the boulder cell
+ * because only the candidates that land in the path-edge band are ever drawn,
+ * and that band has to be able to fill its budget.
+ */
+const GRAVEL_CELL = 1.9;
+/** Floats per packed gravel candidate: pos3, scale3, rot3, colour3, u, u2. */
+const GRAV_STRIDE = 14;
+/** Clearance kept around paths, buildings, tracks and scenery, metres. */
+const SCATTER_MARGIN = 1.5;
+/**
+ * Gravel keeps almost no margin. The whole point of it is that the walkway
+ * stops in a scatter of loose stone rather than against a clean line, and a
+ * 1.5 m keep-out is a 1.5 m clean line — measured, it pushed every pebble out
+ * of the tile next to the kerb.
+ */
+const GRAVEL_MARGIN = 0.15;
+/** How far gravel spills off a path edge, metres. */
+const GRAVEL_REACH = 6;
+/** Of the gravel budget, the share reserved for the path-edge spill band. */
+const GRAVEL_SPILL_BUDGET = 420;
+/** World x of the entrance approach road (mirrors TerrainGen's ENTRANCE_X). */
+const ROAD_X = 2;
+
+/**
+ * One candidate scatter instance.
+ *
+ * The expensive half — noise, height, profile, colour — is resolved once in
+ * `init()`. The cheap half — "is this tile a path, a building or free ground?"
+ * — is re-evaluated whenever the park changes, because the buildable pad is
+ * exactly where the camera lives and blanking a square kilometre of it (which
+ * is what the old `PARK_HALF + 7` exclusion did) is what left the basin a
+ * featureless lavender plain.
+ */
+interface ScatterItem {
+  x: number;
+  z: number;
+  /** Footprint radius for the clearance test, metres. */
+  clear: number;
+  matrix: THREE.Matrix4;
+  r: number;
+  g: number;
+  b: number;
+  emit: number;
+  /** Inside the pad-plus-margin band; budgeted separately from the uplands. */
+  inner: boolean;
+  /** Stable per-item uniform in 0..1 — gravel's path-proximity gate. */
+  u: number;
+  /** A second, independent uniform — the budget thinning gate. */
+  u2: number;
+}
+
+/** Scratch colour and transform for instance writes. Never escape a call. */
+const SCRATCH_COLOUR = new THREE.Color();
+const SCRATCH_OBJ = new THREE.Object3D();
 
 // ---------------------------------------------------------------------------
 // Public sampling API — hot path, called thousands of times per frame
@@ -152,6 +230,65 @@ function surfAt(x: number, z: number): number {
   const cx = x < 0 ? 0 : x >= GRID_W ? GRID_W - 1 : x;
   const cz = z < 0 ? 0 : z >= GRID_H ? GRID_H - 1 : z;
   return state.surfaces[cz * GRID_W + cx];
+}
+
+/** Surface index at a continuous world position. */
+function surfAtWorld(wx: number, wz: number): number {
+  return surfAt(Math.floor(wx * INV_TILE + HALF_W), Math.floor(wz * INV_TILE + HALF_H));
+}
+
+/**
+ * True if anything the player has built comes within `radius` + margin of the
+ * point. This is the per-sample gate that replaced the blanket park-pad
+ * exclusion: a boulder is skipped because *its own tile* is a walkway or a shop
+ * footing, not because it happens to stand inside the buildable square.
+ */
+function tileBlocked(wx: number, wz: number, radius: number, margin = SCATTER_MARGIN): boolean {
+  const r = radius + margin;
+  const x0 = Math.floor((wx - r) * INV_TILE + HALF_W);
+  const x1 = Math.floor((wx + r) * INV_TILE + HALF_W);
+  const z0 = Math.floor((wz - r) * INV_TILE + HALF_H);
+  const z1 = Math.floor((wz + r) * INV_TILE + HALF_H);
+  for (let tz = z0; tz <= z1; tz++) {
+    if (tz < 0 || tz >= GRID_H) continue;
+    for (let tx = x0; tx <= x1; tx++) {
+      if (tx < 0 || tx >= GRID_W) continue;
+      const t = tz * GRID_W + tx;
+      if (state.pathMask[t] !== 0) return true;
+      if (state.occupancy[t].kind !== 'empty') return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Distance from a world point to the nearest path tile *edge*, in metres,
+ * searched out to `reach`. Returns `Infinity` if there is none in range.
+ * Gravel uses this so the terrain/path boundary gets spill instead of
+ * terminating at a clean line.
+ */
+function pathEdgeDistance(wx: number, wz: number, reach: number): number {
+  const h = TILE_SIZE * 0.5;
+  const x0 = Math.floor((wx - reach - h) * INV_TILE + HALF_W);
+  const x1 = Math.floor((wx + reach + h) * INV_TILE + HALF_W);
+  const z0 = Math.floor((wz - reach - h) * INV_TILE + HALF_H);
+  const z1 = Math.floor((wz + reach + h) * INV_TILE + HALF_H);
+  let best = Infinity;
+  for (let tz = z0; tz <= z1; tz++) {
+    if (tz < 0 || tz >= GRID_H) continue;
+    const cz = (tz - HALF_H + 0.5) * TILE_SIZE;
+    for (let tx = x0; tx <= x1; tx++) {
+      if (tx < 0 || tx >= GRID_W) continue;
+      const t = tz * GRID_W + tx;
+      if (state.pathMask[t] === 0 && state.occupancy[t].kind !== 'path') continue;
+      const cx = (tx - HALF_W + 0.5) * TILE_SIZE;
+      const dx = Math.max(Math.abs(wx - cx) - h, 0);
+      const dz = Math.max(Math.abs(wz - cz) - h, 0);
+      const d = Math.sqrt(dx * dx + dz * dz);
+      if (d < best) best = d;
+    }
+  }
+  return best;
 }
 
 /**
@@ -402,8 +539,13 @@ void terrainShade() {
   // --- palette lock --------------------------------------------------------
   // Dust and rock are rebuilt from the bible's hexes off the pack's own value
   // ramp, so the ground owns its colour instead of inheriting the key light's.
+  // Chroma is a *restoration*, not a boost: 1.0 is the bible's hex exactly.
+  // 1.45 pushed #3a3752 (blue/red 1.41) out past 1.56 before the key was even
+  // applied, and stacked on the cold-key hold below it measured 6.0 in the hero
+  // frame. 1.12 keeps the dust from washing to grey under a bright key without
+  // ever leaving the violet-grey the palette names.
   float regV = smoothstep( 0.030, 0.180, dot( regA.rgb, LUMA ) );
-  vec3 regC = chroma( mix( REG_LO, REG_HI, regV ), 1.45 );
+  vec3 regC = chroma( mix( REG_LO, REG_HI, regV ), 1.12 );
   float basV = smoothstep( 0.008, 0.090, dot( basA.rgb, LUMA ) );
   vec3 basC = chroma( mix( BAS_LO, BAS_HI, basV ), 1.40 );
   // Dust-vs-rock separation: the plates read near-black beside the dust, which
@@ -421,7 +563,13 @@ void terrainShade() {
   // Hold the geology cold under an amber key. uKeyWarm is 0 at a neutral sun
   // and 1 at a deep golden-hour amber, so this does nothing at midday and does
   // its work exactly when the light is trying to turn a violet moon sepia.
-  albedo *= mix( vec3( 1.0 ), vec3( 0.80, 1.02, 1.85 ), uKeyWarm );
+  //
+  // It is a *nudge*, not a correction: at (0.80, 1.02, 1.85) it was a 2.31:1
+  // blue-over-red multiply that turned the moon navy in every golden-hour
+  // frame. The bible's regolith is blue/red 1.41, and a warm key is *supposed*
+  // to close that ratio a little — the amber sitting on cold dust is the whole
+  // look. 1.30:1 holds the hue without repainting it.
+  albedo *= mix( vec3( 1.0 ), vec3( 0.94, 1.00, 1.22 ), uKeyWarm );
 
   float luma = dot( albedo, LUMA );
   albedo = mix( albedo, vec3( luma ) * vec3( 0.92, 0.96, 1.12 ), airFade * 0.42 );
@@ -923,6 +1071,20 @@ export class TerrainSystem implements System {
   private propMat: THREE.MeshStandardMaterial | null = null;
   private propGlow = { value: 0.4 };
 
+  /** Scatter candidates, resolved once; gated per park change. */
+  private rockItems: ScatterItem[] = [];
+  /** Packed gravel candidates, `GRAV_STRIDE` floats each. */
+  private gravBuf = new Float32Array(0);
+  private gravCount = 0;
+  private rockOk = new Uint8Array(0);
+  private gravOk = new Uint8Array(0);
+  /** Set when the park changed; cleared when the scatter has been re-gated. */
+  private scatterDirty = true;
+  /** False until the first gate pass has run — see the seed-park note below. */
+  private scatterReady = false;
+  /** Debounce, in real seconds — a dragged path is one rebuild, not sixty. */
+  private scatterTimer = 0;
+
   private spires: THREE.Mesh | null = null;
   private spireMat: THREE.MeshStandardMaterial | null = null;
   private spireRamp: THREE.DataTexture | null = null;
@@ -972,9 +1134,30 @@ export class TerrainSystem implements System {
     this.buildRidge();
 
     // A save load rewrites heights/surfaces wholesale — re-mesh everything.
-    this.offReload = bus.on('state:reloaded', () => {
+    const offReload = bus.on('state:reloaded', () => {
       markTerrainDirty(0, 0, GRID_W - 1, GRID_H - 1);
+      this.scatterDirty = true;
+      this.scatterTimer = 0;
     });
+    // The scatter is gated on paths and occupancy, neither of which exists yet:
+    // the build system seeds the park after every system has initialised. So
+    // the first gate pass runs on the first frame, and again — debounced —
+    // whenever the player changes the park.
+    const markScatter = (): void => {
+      this.scatterDirty = true;
+      // Debounce only *after* the first population. The park seed fires this
+      // ~200 times before the first frame is ever drawn, and re-arming the
+      // window on each one would hold the entire scatter off screen for the
+      // whole of the opening shot.
+      if (this.scatterReady) this.scatterTimer = 0.7;
+    };
+    const offPlaced = bus.on('build:placed', markScatter);
+    const offRemoved = bus.on('build:removed', markScatter);
+    this.offReload = (): void => {
+      offReload();
+      offPlaced();
+      offRemoved();
+    };
 
     this.group.name = 'terrain';
     ctx.world.add(this.group);
@@ -1579,6 +1762,24 @@ export class TerrainSystem implements System {
 
   // -- geology scatter ------------------------------------------------------
 
+  /**
+   * Boulders, crystal shards, dust drifts and gravel — one geometry, one
+   * material, one InstancedMesh, one draw call for every loose rock on the moon.
+   *
+   * Two things were wrong with the old build and both are fixed here:
+   *
+   *  1. It excluded the entire `PARK_HALF + 7` square — a square kilometre of
+   *     ground, and the square the camera sits in for seven of eight shots. The
+   *     exclusion is now per sample: an instance is dropped only where its own
+   *     footprint touches a path or an occupied tile (plus 1.5 m), so the ground
+   *     *between* the walkways is dressed like ground.
+   *  2. Its density function was keyed off `basinDistance` alone, which is ~0
+   *     across the whole basin floor — so even without the exclusion the floor
+   *     would have been bare. The floor now carries a base density of its own.
+   *
+   * Placement is resolved once here; the path/occupancy gate is re-evaluated in
+   * `refreshScatter()` whenever the park changes.
+   */
   private buildScatter(): void {
     const rng = new Rng(0x7e44a1);
     const meta = getTerrainMeta();
@@ -1604,45 +1805,45 @@ export class TerrainSystem implements System {
     }
     geo.computeBoundingSphere();
 
-    const MAX = 560;
     const dummy = new THREE.Object3D();
     const colour = new THREE.Color();
-    const emits: number[] = [];
-    const cols: number[] = [];
-    const mats: THREE.Matrix4[] = [];
+    const rocks: ScatterItem[] = [];
+    const gravel: ScatterItem[] = [];
 
-    const cell = 11;
+    const inPool = (wx: number, wz: number): boolean => {
+      for (const p of meta.pools) {
+        if (Math.hypot(wx - p.x, wz - p.z) < p.radius * 1.35) return true;
+      }
+      return false;
+    };
+
     const span = HALF_W * TILE_SIZE;
-    for (let pass = 0; pass < 2 && mats.length < MAX; pass++) {
-      const jitter = pass * 5.5;
-      for (let gz = -span; gz < span && mats.length < MAX; gz += cell) {
-        for (let gx = -span; gx < span && mats.length < MAX; gx += cell) {
-          const wx = gx + jitter + rng.range(0, cell);
-          const wz = gz + jitter + rng.range(0, cell);
+
+    // --- boulders, crystal shards and dust drifts, over the whole moon -------
+    for (let pass = 0; pass < 2; pass++) {
+      const jitter = pass * 3.5;
+      for (let gz = -span; gz < span; gz += SCATTER_CELL) {
+        for (let gx = -span; gx < span; gx += SCATTER_CELL) {
+          const wx = gx + jitter + rng.range(0, SCATTER_CELL);
+          const wz = gz + jitter + rng.range(0, SCATTER_CELL);
           if (Math.abs(wx) > span - 4 || Math.abs(wz) > span - 4) continue;
 
-          // Keep the buildable pad and the entrance road clear.
-          if (Math.abs(wx) < PARK_HALF + 7 && Math.abs(wz) < PARK_HALF + 7) continue;
-          if (wz > 40 && Math.abs(wx - 2) < 24) continue;
+          // The entrance approach stays legible as a road. Gravel still spills
+          // into it below; only the big masses keep out.
+          if (wz > 60 && Math.abs(wx - ROAD_X) < 11) continue;
 
-          const tx = Math.floor(wx * INV_TILE + HALF_W);
-          const tz = Math.floor(wz * INV_TILE + HALF_H);
-          const surf = surfAt(tx, tz);
+          const surf = surfAtWorld(wx, wz);
           if (surf === S_PLAZA || surf === S_WATER) continue;
-
-          let inPool = false;
-          for (const p of meta.pools) {
-            if (Math.hypot(wx - p.x, wz - p.z) < p.radius * 1.35) {
-              inPool = true;
-              break;
-            }
-          }
-          if (inPool) continue;
+          if (inPool(wx, wz)) continue;
 
           const d = basinDistance(wx, wz, TERRAIN_SEED);
+          // Rim, ejecta apron and uplands keep the heavy scatter; the basin
+          // floor — where the camera lives — gets a base density of its own.
           const density = Math.min(
-            0.85,
-            smooth01(0.74, 1.02, d) * 0.42 + smooth01(1.04, 1.5, d) * 0.5,
+            0.9,
+            smooth01(0.74, 1.02, d) * 0.42 +
+              smooth01(1.04, 1.5, d) * 0.5 +
+              0.34 * (1 - smooth01(0.88, 1.2, d)),
           );
           if (rng.next() > density) continue;
 
@@ -1650,7 +1851,7 @@ export class TerrainSystem implements System {
 
           let kind = 0; // 0 boulder, 1 crystal shard, 2 dust drift
           if ((surf === S_CRYSTAL && rng.bool(0.7)) || (d > 1.15 && rng.bool(0.05))) kind = 1;
-          else if (d < 1.06 || surf === S_ICE) kind = rng.bool(0.55) ? 2 : 0;
+          else if (d < 1.06 || surf === S_ICE) kind = rng.bool(0.42) ? 2 : 0;
 
           let sx: number;
           let sy: number;
@@ -1667,12 +1868,23 @@ export class TerrainSystem implements System {
             sx = rng.range(2.4, 6.2);
             sy = rng.range(0.22, 0.7);
             sz = sx * rng.range(0.7, 1.3);
-            colour.setHSL(0.71 + rng.range(-0.03, 0.03), 0.30, 0.28 + rng.range(-0.06, 0.14));
+            // A dust drift *is* the dust, so it sits at the dust's own value.
+            colour.setHSL(0.71 + rng.range(-0.03, 0.03), 0.30, 0.34 + rng.range(-0.06, 0.14));
           } else {
-            sx = rng.range(0.85, 3.0);
+            // Inside the basin the boulder class runs smaller — a 3 m block in
+            // the middle of the midway reads as an obstacle, a 1 m one reads as
+            // ground. The size classes still overlap, so the field keeps its
+            // silhouette variety.
+            const big = smooth01(0.9, 1.15, d);
+            sx = rng.range(0.55, 1.2 + 1.8 * big);
             sy = sx * rng.range(0.55, 1.05);
             sz = sx * rng.range(0.78, 1.3);
-            colour.setHSL(0.7 + rng.range(-0.04, 0.04), 0.32, 0.14 + rng.range(-0.04, 0.15));
+            // A boulder is the same rock as the ground, one value tier down —
+            // not a black hole. At L 0.14 these photographed as silhouettes cut
+            // out of the dust field rather than as masses standing on it; the
+            // grounding comes from the contact-darkening foot and the cast
+            // shadow, not from painting the whole rock near-black.
+            colour.setHSL(0.7 + rng.range(-0.04, 0.04), 0.32, 0.23 + rng.range(-0.05, 0.16));
           }
 
           const tilt = kind === 1 ? rng.range(0, 0.3) : rng.range(0, 0.16);
@@ -1684,18 +1896,72 @@ export class TerrainSystem implements System {
           );
           dummy.scale.set(sx, sy, sz);
           dummy.updateMatrix();
-          mats.push(dummy.matrix.clone());
-          emits.push(emit);
-          cols.push(colour.r, colour.g, colour.b);
+          rocks.push({
+            x: wx,
+            z: wz,
+            clear: Math.max(sx, sz) * 0.6,
+            matrix: dummy.matrix.clone(),
+            r: colour.r,
+            g: colour.g,
+            b: colour.b,
+            emit,
+            inner: Math.abs(wx) < INNER_HALF && Math.abs(wz) < INNER_HALF,
+            u: rng.next(),
+            u2: rng.next(),
+          });
         }
       }
     }
 
-    const count = mats.length;
-    if (count === 0) {
+    // --- gravel: the third size class ----------------------------------------
+    // 0.25-0.6 m clumps, biased hard to the path edges so the walkway does not
+    // terminate against clean ground.
+    //
+    // The spill band is a thin ribbon — the ground within 6 m of a walkway is a
+    // few thousand square metres out of a hundred thousand — so it has to be
+    // *sampled* far more finely than the boulder field or it starves: measured
+    // at a 3.2 m cell, only 75 of 5575 candidates landed in the band. At 1.9 m
+    // over the pad it is five times that, which is what makes the edge read.
+    //
+    // At that sample count a candidate cannot afford a Matrix4 and an object
+    // header each, so gravel lives in one packed Float32Array and its matrices
+    // are composed at write time, for the ~500 that are actually drawn.
+    const gspan = Math.min(span - 4, PARK_HALF + 16);
+    const gravBuf: number[] = [];
+    for (let gz = -gspan; gz < gspan; gz += GRAVEL_CELL) {
+      for (let gx = -gspan; gx < gspan; gx += GRAVEL_CELL) {
+        const wx = gx + rng.range(0, GRAVEL_CELL);
+        const wz = gz + rng.range(0, GRAVEL_CELL);
+        if (surfAtWorld(wx, wz) === S_WATER) continue;
+        if (inPool(wx, wz)) continue;
+        if (rng.next() > 0.62) continue;
+
+        const sx = rng.range(0.25, 0.6);
+        const sy = sx * rng.range(0.42, 0.85);
+        const sz = sx * rng.range(0.75, 1.45);
+        // Same dust/rock hue family as the boulders, one value tier lighter so
+        // the pebbles catch the key where a boulder's flank is already in shade.
+        colour.setHSL(0.7 + rng.range(-0.05, 0.05), 0.28, 0.26 + rng.range(-0.06, 0.16));
+        const tilt = rng.range(0, 0.42);
+        gravBuf.push(
+          wx, terrainHeightAt(wx, wz) - sy * 0.34, wz,
+          sx, sy, sz,
+          Math.cos(rng.range(0, TAU)) * tilt, rng.range(0, TAU), Math.sin(rng.range(0, TAU)) * tilt,
+          colour.r, colour.g, colour.b,
+          rng.next(), rng.next(),
+        );
+      }
+    }
+
+    if (rocks.length === 0 && gravBuf.length === 0) {
       geo.dispose();
       return;
     }
+    this.rockItems = rocks;
+    this.gravBuf = Float32Array.from(gravBuf);
+    this.gravCount = (gravBuf.length / GRAV_STRIDE) | 0;
+    this.rockOk = new Uint8Array(rocks.length);
+    this.gravOk = new Uint8Array(this.gravCount);
 
     const mat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
@@ -1716,44 +1982,164 @@ export class TerrainSystem implements System {
     mat.onBeforeCompile = (shader) => {
       shader.uniforms.uPropGlow = glow;
       shader.uniforms.uKeyWarm = warm;
-      shader.vertexShader = `attribute float aEmit;\nvarying float vEmit;\n${shader.vertexShader}`
-        .replace('#include <begin_vertex>', '#include <begin_vertex>\n  vEmit = aEmit;');
-      shader.fragmentShader = `varying float vEmit;\nuniform float uPropGlow;\nuniform float uKeyWarm;\n${shader.fragmentShader}`
+      shader.vertexShader = `attribute float aEmit;\nvarying float vEmit;\nvarying float vFoot;\n${shader.vertexShader}`
+        .replace(
+          '#include <begin_vertex>',
+          `#include <begin_vertex>
+  vEmit = aEmit;
+  // Contact darkening, part 2. Every prism in this mesh — boulder, shard,
+  // drift, gravel clump and shelf slab — has its base ring at local y = 0, so
+  // the bottom third of any of them is the part sitting in its own dust.
+  vFoot = 1.0 - smoothstep( 0.0, 0.42, position.y );`,
+        );
+      shader.fragmentShader = `varying float vEmit;\nvarying float vFoot;\nuniform float uPropGlow;\nuniform float uKeyWarm;\n${shader.fragmentShader}`
         // Same cold-hold as the surface shader. Boulders and plates are the
         // same geology as the ground they sit on and must swing with it, or the
         // scatter reads as warm gravel strewn over a violet moon.
         .replace(
           '#include <color_fragment>',
           `#include <color_fragment>
-  diffuseColor.rgb *= mix( vec3( 1.0 ), vec3( 0.80, 1.02, 1.85 ), uKeyWarm );`,
+  diffuseColor.rgb *= mix( vec3( 1.0 ), vec3( 0.94, 1.00, 1.22 ), uKeyWarm );
+  // A 0.3 m gravel clump is far too small to catch its own cast shadow in the
+  // map, so without this it floats exactly the way the litter decals do.
+  diffuseColor.rgb *= mix( 1.0, 0.46, vFoot );`,
         )
         .replace(
           '#include <emissivemap_fragment>',
           'totalEmissiveRadiance = vColor * ( vEmit * uPropGlow );',
         );
     };
-    mat.customProgramCacheKey = (): string => 'cosmic-geology-v2';
+    mat.customProgramCacheKey = (): string => 'cosmic-geology-v3';
 
-    geo.setAttribute('aEmit', new THREE.InstancedBufferAttribute(new Float32Array(emits), 1));
+    geo.setAttribute(
+      'aEmit',
+      new THREE.InstancedBufferAttribute(new Float32Array(SCATTER_MAX), 1),
+    );
 
-    const mesh = new THREE.InstancedMesh(geo, mat, count);
+    const mesh = new THREE.InstancedMesh(geo, mat, SCATTER_MAX);
     mesh.name = 'geologyScatter';
-    // Contact darkening: a boulder that casts nothing floats on the surface.
+    // Contact darkening, part 1: a boulder that casts nothing floats on the
+    // surface.
     mesh.castShadow = true;
     mesh.receiveShadow = true;
     mesh.frustumCulled = false;
-    for (let i = 0; i < count; i++) {
-      mesh.setMatrixAt(i, mats[i]);
-      colour.setRGB(cols[i * 3], cols[i * 3 + 1], cols[i * 3 + 2]);
-      mesh.setColorAt(i, colour);
-    }
-    mesh.instanceMatrix.needsUpdate = true;
-    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+    mesh.instanceColor = new THREE.InstancedBufferAttribute(
+      new Float32Array(SCATTER_MAX * 3),
+      3,
+    );
+    mesh.count = 0;
 
     this.props = mesh;
     this.propGeo = geo;
     this.propMat = mat;
     this.group.add(mesh);
+  }
+
+  /**
+   * Decide which scatter candidates are actually drawn, and write them into the
+   * instanced mesh.
+   *
+   * Cheap by construction: no noise, no height sampling, no allocation — just a
+   * tile lookup per candidate. Runs once on the first frame (paths are laid by
+   * the build system *after* terrain init) and again, debounced, whenever the
+   * player builds or demolishes.
+   */
+  private refreshScatter(): void {
+    const mesh = this.props;
+    if (!mesh) return;
+    const rocks = this.rockItems;
+    const gb = this.gravBuf;
+    const emitAttr = mesh.geometry.getAttribute('aEmit') as THREE.InstancedBufferAttribute;
+    const colAttr = mesh.instanceColor;
+
+    // Pass 1: which candidates are clear of everything the player has built,
+    // and — for gravel — close enough to a walkway edge to read as spill.
+    let nRockIn = 0;
+    let nRockOut = 0;
+    for (let i = 0; i < rocks.length; i++) {
+      const it = rocks[i];
+      const ok = !tileBlocked(it.x, it.z, it.clear);
+      this.rockOk[i] = ok ? 1 : 0;
+      if (ok) {
+        if (it.inner) nRockIn++;
+        else nRockOut++;
+      }
+    }
+    // Gravel is gated in two classes with two budgets: the spill band along the
+    // walkway edges (1 = spill), and a thinner dusting of the open ground
+    // between them (2 = field). Sharing one budget let the field — which covers
+    // fifty times the area — swallow the spill, and the path edge is the half
+    // that matters, because it is the join the eye lands on.
+    let nSpill = 0;
+    let nField = 0;
+    for (let i = 0; i < this.gravCount; i++) {
+      const o = i * GRAV_STRIDE;
+      let cls = 0;
+      if (!tileBlocked(gb[o], gb[o + 2], 0.2, GRAVEL_MARGIN)) {
+        const u = gb[o + 12];
+        const dEdge = pathEdgeDistance(gb[o], gb[o + 2], GRAVEL_REACH);
+        if (dEdge <= GRAVEL_REACH) {
+          // Steep falloff inside the band: with a fixed instance budget, an
+          // even 6 m spread reads as "a few pebbles somewhere near the path"
+          // while the same count concentrated in the first couple of metres
+          // reads as the walkway spilling into the dust, which is the defect.
+          if (u < 1 - 0.45 * Math.pow(dEdge / GRAVEL_REACH, 0.55)) cls = 1;
+        } else if (u < 0.16) cls = 2;
+      }
+      this.gravOk[i] = cls;
+      if (cls === 1) nSpill++;
+      else if (cls === 2) nField++;
+    }
+
+    // Pass 2: thin each class to its budget with its own stable per-item
+    // uniform, so the survivors stay evenly spread instead of the loop simply
+    // running out of instances halfway across the map.
+    const inBudget = Math.min(ROCK_BUDGET_INNER, nRockIn);
+    const outBudget = Math.min(ROCK_BUDGET_OUTER, nRockOut);
+    const spillBudget = Math.min(GRAVEL_SPILL_BUDGET, nSpill);
+    const fieldBudget = Math.max(
+      0,
+      Math.min(SCATTER_MAX - inBudget - outBudget - spillBudget, nField),
+    );
+    const keepIn = nRockIn > 0 ? inBudget / nRockIn : 0;
+    const keepOut = nRockOut > 0 ? outBudget / nRockOut : 0;
+    const keepSpill = nSpill > 0 ? spillBudget / nSpill : 0;
+    const keepField = nField > 0 ? fieldBudget / nField : 0;
+
+    const colour = SCRATCH_COLOUR;
+    let n = 0;
+    const write = (it: ScatterItem): void => {
+      mesh.setMatrixAt(n, it.matrix);
+      colour.setRGB(it.r, it.g, it.b);
+      mesh.setColorAt(n, colour);
+      emitAttr.setX(n, it.emit);
+      n++;
+    };
+    for (let i = 0; i < rocks.length && n < SCATTER_MAX; i++) {
+      if (this.rockOk[i] && rocks[i].u2 < (rocks[i].inner ? keepIn : keepOut)) write(rocks[i]);
+    }
+    const dummy = SCRATCH_OBJ;
+    for (let i = 0; i < this.gravCount && n < SCATTER_MAX; i++) {
+      const cls = this.gravOk[i];
+      if (!cls) continue;
+      const o = i * GRAV_STRIDE;
+      if (gb[o + 13] >= (cls === 1 ? keepSpill : keepField)) continue;
+      dummy.position.set(gb[o], gb[o + 1], gb[o + 2]);
+      dummy.scale.set(gb[o + 3], gb[o + 4], gb[o + 5]);
+      dummy.rotation.set(gb[o + 6], gb[o + 7], gb[o + 8]);
+      dummy.updateMatrix();
+      mesh.setMatrixAt(n, dummy.matrix);
+      colour.setRGB(gb[o + 9], gb[o + 10], gb[o + 11]);
+      mesh.setColorAt(n, colour);
+      emitAttr.setX(n, 0);
+      n++;
+    }
+
+    mesh.count = n;
+    mesh.instanceMatrix.needsUpdate = true;
+    emitAttr.needsUpdate = true;
+    if (colAttr) colAttr.needsUpdate = true;
+    this.scatterReady = true;
   }
 
   // -- distant ridge apron --------------------------------------------------
@@ -1948,7 +2334,7 @@ export class TerrainSystem implements System {
     return w < 0 ? 0 : w > 1 ? 1 : w;
   }
 
-  update(_dt: number, ctx: GameContext): void {
+  update(dt: number, ctx: GameContext): void {
     const t = ctx.timeUniform.value;
     const f = ((ctx.state.clock.dayFraction % 1) + 1) % 1;
     // 1 = deep night, 0 = full day. Self-contained so the terrain never has to
@@ -1965,6 +2351,16 @@ export class TerrainSystem implements System {
     // The ground pool is driven by exactly the same night factor as the crystal
     // that casts it, so the light and its pool can never disagree.
     if (this.poolMat) this.poolMat.opacity = (0.05 + 0.42 * night) * pulse;
+
+    // Re-gate the geology scatter against the built park. A few thousand tile
+    // lookups, no allocation, and never more than once per debounce window.
+    if (this.scatterDirty) {
+      this.scatterTimer -= dt;
+      if (this.scatterTimer <= 0) {
+        this.scatterDirty = false;
+        this.refreshScatter();
+      }
+    }
 
     // Amortised rebuild: at most one chunk per frame.
     if (dirtyChunks.size > 0) {
@@ -2010,6 +2406,14 @@ export class TerrainSystem implements System {
     this.slabGeo = null;
     this.arches = null;
     this.ridge = null;
+    this.rockItems = [];
+    this.gravBuf = new Float32Array(0);
+    this.gravCount = 0;
+    this.rockOk = new Uint8Array(0);
+    this.gravOk = new Uint8Array(0);
+    this.scatterReady = false;
+    this.scatterDirty = true;
+    this.scatterTimer = 0;
     dirtyChunks.clear();
   }
 }
