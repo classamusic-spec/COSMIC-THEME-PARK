@@ -252,11 +252,26 @@ type WaveFn = (x: number, y: number, z: number) => number;
 
 class Part {
   private geos: THREE.BufferGeometry[] = [];
+  /**
+   * Layout id written to the `avar` attribute, or `null` for parts that carry
+   * no variant channel at all. `-1` means "always drawn"; 0..2 select one of
+   * the crystal layouts (see `patchVariantShader`).
+   */
+  private variant: number | null = null;
 
   constructor(private readonly fabric = false, private readonly phase = 0) {}
 
   get empty(): boolean {
     return this.geos.length === 0;
+  }
+
+  /**
+   * Tag every geometry added from now on with a layout id. Once called, the
+   * whole part carries `avar`, so the merge stays attribute-consistent.
+   */
+  setVariant(v: number): this {
+    this.variant = v;
+    return this;
   }
 
   /** Adds `g` (consumed — do not reuse) transformed by `m`, tinted `hex`. */
@@ -285,9 +300,13 @@ class Part {
       }
       g.setAttribute('awave', new THREE.BufferAttribute(w, 2));
     }
+    if (this.variant !== null) {
+      const v = new Float32Array(n).fill(this.variant);
+      g.setAttribute('avar', new THREE.BufferAttribute(v, 1));
+    }
     // Drop anything the merge does not need and that would fail the union.
     for (const key of Object.keys(g.attributes)) {
-      if (key !== 'position' && key !== 'normal' && key !== 'uv' && key !== 'color' && key !== 'awave') {
+      if (key !== 'position' && key !== 'normal' && key !== 'uv' && key !== 'color' && key !== 'awave' && key !== 'avar') {
         g.deleteAttribute(key);
       }
     }
@@ -449,6 +468,151 @@ function matCrystal(): THREE.MeshPhysicalMaterial {
     ownedMaterials.push(m);
   }
   return _crystal;
+}
+
+// ---------------------------------------------------------------------------
+// Per-instance layout variation
+//
+// A scenery def is one `InstancedMesh` per part, so every placement shares one
+// geometry: baking a layout in means every crystal in the park is the same
+// mesh at the same angle, which is exactly what the review called out. The fix
+// keeps the single draw call and moves the variation into the vertex shader:
+//
+//  * three layouts live in one buffer, tagged with the `avar` attribute;
+//  * a hash of the instance's own translation picks one and collapses the
+//    other two to a degenerate point, so a third of the buffer rasterises;
+//  * the same hash yaws the survivor through a full turn and scales it
+//    0.78–1.24, which is variation the entity renderer's ±4° / ±8° cannot
+//    reach.
+//
+// `avar < 0` opts out of the culling (single-layout defs) but keeps the yaw
+// and scale. Because the vertex positions move, the shadow pass needs the same
+// maths — the materials attach a patched `MeshDepthMaterial` to the mesh the
+// first time they render.
+// ---------------------------------------------------------------------------
+
+const VARIANT_CHUNK = /* glsl */`
+attribute float avar;
+float cosmicHash21(vec2 p) {
+  vec3 q = fract(vec3(p.xyx) * 0.1031);
+  q += dot(q, q.yzx + 33.33);
+  return fract((q.x + q.y) * q.z);
+}
+/** x = layout index, y = yaw, z = uniform scale. */
+vec3 cosmicVariantKey(vec2 ip) {
+  float v = min(2.0, floor(cosmicHash21(ip) * 3.0));
+  float yaw = cosmicHash21(ip + vec2(17.13, 5.71)) * 6.28318531;
+  float sc = 0.78 + cosmicHash21(ip + vec2(41.71, 93.37)) * 0.46;
+  return vec3(v, yaw, sc);
+}
+vec3 cosmicYaw(vec3 p, float a) {
+  float c = cos(a);
+  float s = sin(a);
+  return vec3(c * p.x + s * p.z, p.y, -s * p.x + c * p.z);
+}
+`;
+
+function patchVariantShader(shader: { vertexShader: string }): void {
+  shader.vertexShader = `${VARIANT_CHUNK}\n${shader.vertexShader}`
+    .replace(
+      '#include <beginnormal_vertex>',
+      `#include <beginnormal_vertex>
+  #ifdef USE_INSTANCING
+    objectNormal = cosmicYaw(objectNormal, cosmicVariantKey(vec2(instanceMatrix[3].x, instanceMatrix[3].z)).y);
+  #endif`,
+    )
+    .replace(
+      '#include <begin_vertex>',
+      `#include <begin_vertex>
+  #ifdef USE_INSTANCING
+  {
+    vec3 vkey = cosmicVariantKey(vec2(instanceMatrix[3].x, instanceMatrix[3].z));
+    if (avar >= 0.0 && abs(avar - vkey.x) > 0.5) {
+      transformed = vec3(0.0);
+    } else {
+      transformed = cosmicYaw(transformed, vkey.y) * vkey.z;
+    }
+  }
+  #endif`,
+    );
+}
+
+let _crystalVar: THREE.MeshPhysicalMaterial | null = null;
+let _crystalLit: THREE.MeshStandardMaterial | null = null;
+let _crystalGlow: THREE.MeshBasicMaterial | null = null;
+let _crystalDepth: THREE.MeshDepthMaterial | null = null;
+
+/**
+ * Depth material for the varied crystals. Without it the shadow pass draws the
+ * un-yawed union of all three layouts and the ground picks up a shadow that
+ * does not match the prop standing on it.
+ */
+function matCrystalDepth(): THREE.MeshDepthMaterial {
+  if (!_crystalDepth) {
+    const m = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking });
+    m.onBeforeCompile = patchVariantShader;
+    m.customProgramCacheKey = () => 'cosmic-variant-depth';
+    m.name = 'prop.crystal.depth';
+    _crystalDepth = m;
+    ownedMaterials.push(m);
+  }
+  return _crystalDepth;
+}
+
+/**
+ * The shadow map is rendered before the main pass and never calls
+ * `Material.onBeforeRender`, so the override is attached on the first main-pass
+ * render of each mesh — one frame of stale shadow at startup, none after.
+ */
+function attachVariantDepth(object: THREE.Object3D): void {
+  if (object.customDepthMaterial === undefined) object.customDepthMaterial = matCrystalDepth();
+}
+
+function matCrystalVaried(): THREE.MeshPhysicalMaterial {
+  if (!_crystalVar) {
+    const m = matCrystal().clone();
+    m.name = 'prop.crystal.var';
+    m.onBeforeCompile = patchVariantShader;
+    m.customProgramCacheKey = () => 'cosmic-variant-crystal';
+    m.onBeforeRender = (_r, _s, _c, _g, object) => attachVariantDepth(object);
+    _crystalVar = m;
+    ownedMaterials.push(m);
+  }
+  return _crystalVar;
+}
+
+function matCrystalLit(): THREE.MeshStandardMaterial {
+  if (!_crystalLit) {
+    const m = matEmissive().clone();
+    m.name = 'prop.emissive.var';
+    m.onBeforeCompile = (shader) => {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <emissivemap_fragment>',
+        `#include <emissivemap_fragment>
+  #ifdef USE_COLOR
+    totalEmissiveRadiance *= vColor;
+  #endif`,
+      );
+      patchVariantShader(shader);
+    };
+    m.customProgramCacheKey = () => 'cosmic-variant-emissive';
+    m.onBeforeRender = (_r, _s, _c, _g, object) => attachVariantDepth(object);
+    _crystalLit = m;
+    ownedMaterials.push(m);
+  }
+  return _crystalLit;
+}
+
+function matCrystalGlow(): THREE.MeshBasicMaterial {
+  if (!_crystalGlow) {
+    const m = matGlow().clone();
+    m.name = 'prop.glow.var';
+    m.onBeforeCompile = patchVariantShader;
+    m.customProgramCacheKey = () => 'cosmic-variant-glow';
+    _crystalGlow = m;
+    ownedMaterials.push(m);
+  }
+  return _crystalGlow;
 }
 
 // ---------------------------------------------------------------------------
@@ -1989,32 +2153,119 @@ function sceGlassTree(): InstancedPart[] {
   return finish([cryst, matCrystal()], [lit, matEmissive()], [glow, matGlow()]);
 }
 
-/** Crystal Cluster — 5.5 m of native cyan crystal, lit from beneath. */
-function sceCrystal(): InstancedPart[] {
+/**
+ * One crystal shard: a tapered hexagonal prism capped with a six-sided
+ * pyramid, because a real crystal terminates in a point and a flat-topped
+ * cylinder is what made these read as traffic cones.
+ */
+function addShard(
+  part: Part, x: number, z: number, h: number, rad: number,
+  leanX: number, leanZ: number, yaw: number, tint: number,
+): void {
+  const capH = Math.min(h * 0.34, rad * 2.8);
+  const bodyH = h - capH;
+  const rTop = rad * 0.52;
+  // One matrix for the whole shard, pivoting at the base, so the lean carries
+  // the cap and the facet with it instead of shearing them off the axis.
+  const m = xf(x, 0, z, leanZ, yaw, -leanX).clone();
+  const body = cylGeo(rTop, rad, bodyH, 6);
+  body.translate(0, bodyH / 2, 0);
+  part.add(body, tint, m);
+  const cap = coneGeo(rTop * 1.04, capH, 6);
+  cap.translate(0, bodyH + capH / 2 - 0.02, 0);
+  part.add(cap, mix(tint, 0xffffff, 0.25), m);
+  // Cleavage facet — a thin bright sliver up one face.
+  const facet = boxGeo(rad * 0.30, bodyH * 0.70, rad * 0.07);
+  facet.translate(rad * 0.78, bodyH * 0.44, 0);
+  part.add(facet, mix(tint, 0xffffff, 0.45), m);
+}
+
+/** The lit collar where a shard erupts from the regolith. */
+function addShardCollar(part: Part, x: number, z: number, rad: number, yaw: number): void {
+  part.add(cylGeo(rad * 1.12, rad * 1.26, 0.10, 6, 0), mix(P.cyan, 0x000000, 0.25), xf(x, 0.05, z, 0, yaw));
+}
+
+type ShardSpec = [x: number, z: number, h: number, rad: number, lean: number];
+
+/**
+ * Crystal Cluster layouts. Three genuinely different silhouettes so the seed
+ * park is not one prop repeated: a tall spire, a low fan and a leaning twin.
+ * Heights are 6.5 / 3.2 / 4.8 m against a 1.7 m guest.
+ */
+const CRYSTAL_LAYOUTS: readonly { shards: readonly ShardSpec[]; rubble: number; pool: number; seed: number }[] = [
+  {
+    // 0 — tall three-spike spire, tight footprint, reads as a landmark.
+    seed: 0x0c3157, rubble: 5, pool: 6.4,
+    shards: [
+      [0, 0, 6.5, 0.50, 0.05], [0.66, 0.38, 4.4, 0.34, 0.20], [-0.58, 0.46, 3.3, 0.30, 0.24],
+      [0.22, -0.72, 2.1, 0.22, 0.30], [-0.62, -0.52, 1.5, 0.18, 0.34],
+    ],
+  },
+  {
+    // 1 — low nine-shard fan, wide and splayed, fills a plaza edge.
+    seed: 0x51e7a3, rubble: 7, pool: 8.2,
+    shards: [
+      [0, 0.15, 3.2, 0.36, 0.10], [0.95, 0.05, 2.6, 0.30, 0.34], [-0.90, 0.22, 2.8, 0.31, 0.36],
+      [1.72, -0.35, 1.9, 0.24, 0.46], [-1.68, -0.28, 2.0, 0.25, 0.48], [0.52, -1.05, 1.5, 0.20, 0.42],
+      [-0.55, -1.12, 1.3, 0.19, 0.44], [2.25, 0.55, 1.1, 0.16, 0.52], [-2.15, 0.62, 1.2, 0.17, 0.54],
+    ],
+  },
+  {
+    // 2 — leaning twin, an A-frame silhouette with a shared base.
+    seed: 0x9b2d41, rubble: 6, pool: 7.0,
+    shards: [
+      [-0.52, 0.10, 4.8, 0.44, 0.30], [0.62, -0.12, 3.9, 0.38, -0.34], [0.05, 0.92, 2.2, 0.24, 0.22],
+      [-1.35, -0.62, 1.6, 0.20, 0.38], [1.28, 0.70, 1.4, 0.19, 0.36],
+    ],
+  },
+] as const;
+
+function addCrystalLayout(cryst: Part, lit: Part, glow: Part, index: number): void {
+  const L = CRYSTAL_LAYOUTS[index];
+  const r = new Rng(L.seed);
+  for (const [x, z, h, rad, lean] of L.shards) {
+    const a = Math.atan2(z, x) + r.range(-0.4, 0.4);
+    const tint = mix(0x4fd6ff, 0xd8f6ff, r.next() * 0.6);
+    addShard(cryst, x, z, h, rad, Math.cos(a) * lean, Math.sin(a) * lean, r.range(0, 1.05), tint);
+    addShardCollar(lit, x, z, rad, r.range(0, 1.05));
+  }
+  // Base rubble — chips half-buried around the foot.
+  const spread = 1.2 + L.pool * 0.16;
+  for (let i = 0; i < L.rubble; i++) {
+    const a = (i / L.rubble) * Math.PI * 2 + r.range(-0.35, 0.35);
+    const rad = spread * r.range(0.6, 1.0);
+    cryst.add(coneGeo(r.range(0.11, 0.19), r.range(0.32, 0.6), 5), 0x63d8ff,
+      xf(Math.cos(a) * rad, 0.2, Math.sin(a) * rad, Math.sin(a) * 0.45, r.range(0, 1.2), -Math.cos(a) * 0.45));
+  }
+  glowPool(glow, 0, 0, L.pool, mix(P.cyan, 0x000000, 0.80), 0.06);
+}
+
+/**
+ * Crystal Cluster — the signature prop of Luna Prime. The default id carries
+ * all three layouts and lets the vertex shader pick per placement; the
+ * `-spire` / `-fan` / `-twin` ids each carry one, for authored placement.
+ */
+function sceCrystalMixed(): InstancedPart[] {
   const cryst = new Part();
   const lit = new Part();
   const glow = new Part();
-  const r = new Rng(0x0c3157);
-  const shards: [number, number, number, number][] = [
-    [0, 0, 5.5, 0.46], [0.95, 0.5, 3.6, 0.36], [-0.85, 0.7, 4.2, 0.40],
-    [0.3, -1.05, 2.9, 0.32], [-1.15, -0.75, 2.2, 0.28], [1.35, -0.4, 1.7, 0.24],
-    [-0.35, 1.25, 1.5, 0.22],
-  ];
-  for (const [x, z, h, rad] of shards) {
-    const lean = Math.min(0.30, Math.hypot(x, z) * 0.16);
-    const a = Math.atan2(z, x);
-    const tint = mix(0x4fd6ff, 0xd8f6ff, r.next() * 0.6);
-    cryst.add(cylGeo(rad * 0.32, rad, h, 6), tint,
-      xf(x, h / 2, z, Math.sin(a) * lean, r.range(0, 1.2), -Math.cos(a) * lean));
-    lit.add(cylGeo(rad * 1.02, rad * 1.08, 0.09, 6, 0), mix(P.cyan, 0x000000, 0.25), xf(x, 0.05, z, 0, r.range(0, 1.2)));
+  for (let v = 0; v < CRYSTAL_LAYOUTS.length; v++) {
+    cryst.setVariant(v);
+    lit.setVariant(v);
+    glow.setVariant(v);
+    addCrystalLayout(cryst, lit, glow, v);
   }
-  // Base rubble.
-  for (let i = 0; i < 6; i++) {
-    const a = (i / 6) * Math.PI * 2 + 0.3;
-    cryst.add(coneGeo(0.16, 0.5, 5), 0x63d8ff, xf(Math.cos(a) * 1.7, 0.24, Math.sin(a) * 1.7, Math.sin(a) * 0.4, 0, -Math.cos(a) * 0.4));
-  }
-  glowPool(glow, 0, 0, 7.0, mix(P.cyan, 0x000000, 0.80), 0.06);
-  return finish([cryst, matCrystal()], [lit, matEmissive()], [glow, matGlow()]);
+  return finish([cryst, matCrystalVaried()], [lit, matCrystalLit()], [glow, matCrystalGlow()]);
+}
+
+function sceCrystalOne(index: number): () => InstancedPart[] {
+  return () => {
+    const cryst = new Part().setVariant(-1);
+    const lit = new Part().setVariant(-1);
+    const glow = new Part().setVariant(-1);
+    addCrystalLayout(cryst, lit, glow, index);
+    return finish([cryst, matCrystalVaried()], [lit, matCrystalLit()], [glow, matCrystalGlow()]);
+  };
 }
 
 /** Coolant Fountain — 3.4 m, luminous coolant arcing in low gravity. */
@@ -2313,7 +2564,12 @@ const SCENERY_BUILDERS: Record<string, () => InstancedPart[]> = {
   'sce-bin': sceBin,
   'sce-planter': scePlanter,
   'sce-glasstree': sceGlassTree,
-  'sce-crystal': sceCrystal,
+  // Default id mixes all three layouts per placement; the three explicit ids
+  // let the catalog and the seed park plant a chosen silhouette.
+  'sce-crystal': sceCrystalMixed,
+  'sce-crystal-spire': sceCrystalOne(0),
+  'sce-crystal-fan': sceCrystalOne(1),
+  'sce-crystal-twin': sceCrystalOne(2),
   'sce-fountain': sceFountain,
   'sce-arch': sceArch,
   'sce-banner': sceBanner,
@@ -2369,7 +2625,12 @@ export function buildShopModel(defId: string): THREE.Object3D {
 export function getSceneryTemplate(defId: string): InstancedPart[] {
   let parts = sceneryCache.get(defId);
   if (!parts) {
-    const build = SCENERY_BUILDERS[defId] ?? scePlaceholder;
+    // Unknown crystal ids fall back to a layout rather than a crate, so a new
+    // catalog entry named `sce-crystal-<anything>` still plants crystal.
+    const fallback = defId.startsWith('sce-crystal')
+      ? sceCrystalOne(hashId(defId) % CRYSTAL_LAYOUTS.length)
+      : scePlaceholder;
+    const build = SCENERY_BUILDERS[defId] ?? fallback;
     parts = build();
     sceneryCache.set(defId, parts);
   }

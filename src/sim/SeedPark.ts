@@ -26,6 +26,12 @@
  *     a spine up the middle, a cross avenue, two spurs and a north avenue,
  *     closed by a south link. A guest can always walk on rather than turn
  *     around, which is what stops the crowd sim from pooling in cul-de-sacs.
+ *  4. **The queues.** Every attraction is fed by an authored switchback of
+ *     `path-queue`, which is the one piece of walkway the path renderer fits
+ *     with posts and a rail. Without them the crowd has nowhere to *be* except
+ *     the midway, and eleven rides surrounded by shapeless puddles of guests is
+ *     the single clearest tell that a park sim has no throughput model behind
+ *     it. See `QUEUE_RUNS` for how each one is drawn.
  *
  * Skyline
  * -------
@@ -52,7 +58,8 @@
  *   ride          ~10 calls each — per placement
  *   shop/facility  ~8 calls each — per placement
  *   scenery       ~10 calls per **definition**, whatever the count
- *   walkway         4 calls for the entire network
+ *   walkway         4 calls for the entire network — queue railings included,
+ *                   because they are merged into the same three family meshes
  *
  * That shape is what the layout is tuned around. Scenery is nearly free by the
  * hundred and expensive by the *kind*, so this file spends lavishly on the
@@ -72,7 +79,8 @@
 import { placeEntity, placePath } from '@/build/BuildController';
 import { state } from '@/core/store';
 import { hireStaff } from '@/sim/Staff';
-import type { StaffRole } from '@/core/types';
+import { tileKey } from '@/core/types';
+import type { StaffRole, TileCoord } from '@/core/types';
 
 // ---------------------------------------------------------------------------
 // Vocabulary
@@ -89,6 +97,8 @@ interface SeedProp {
 /** Path styles used by the layout. */
 const GLOW = 'path-glowstone';
 const PLAS = 'path-plasteel';
+/** Queue railing. The only style the path renderer fits with posts and a rail. */
+const QUEUE = 'path-queue';
 
 /** The starting crew, hired the moment the gates open. */
 /**
@@ -121,16 +131,22 @@ const VERGE_E = AXIS_E + 1;
 
 let placedCount = 0;
 let skippedCount = 0;
+let queueCount = 0;
 
 function unlock(id: string): void {
   state.unlocked.add(id);
 }
 
-/** Place one authored prop, free of charge and ignoring the research lock. */
-function put(id: string, x: number, z: number, r = 0): void {
+/**
+ * Place one authored prop, free of charge and ignoring the research lock.
+ * Returns the new entity id, or -1 if the spot was already taken.
+ */
+function put(id: string, x: number, z: number, r = 0): number {
   unlock(id);
-  if (placeEntity(id, x, z, r, { free: true }).ok) placedCount += 1;
+  const res = placeEntity(id, x, z, r, { free: true });
+  if (res.ok) placedCount += 1;
   else skippedCount += 1;
+  return res.ok ? res.entityId : -1;
 }
 
 function putAll(id: string, cells: ReadonlyArray<readonly [number, number]>): void {
@@ -297,6 +313,173 @@ const ATTRACTIONS: readonly SeedProp[] = [
 ];
 
 // ---------------------------------------------------------------------------
+// 3b — queue lines
+// ---------------------------------------------------------------------------
+
+/**
+ * One authored queue run.
+ *
+ * A run is written the way a guest walks it: it starts at the **mouth**, which
+ * always butts onto the existing midway, and each leg steps `count` tiles in
+ * one direction until it reaches the **head**, the tile touching the ride
+ * footprint. The head becomes the ride's `entrance`, so `Guests` builds its
+ * lane back down the run and the line stands in the switchback instead of
+ * pooling on the promenade.
+ *
+ * Three rules make a run read as a queue rather than as a wide bit of path,
+ * and all three are checked by eye against the tile map before a run is added:
+ *
+ *  * **One tile wide, one mouth.** Railings are emitted on *open* edges, so a
+ *    two-wide run loses its inner rail and a second touch on the midway gives
+ *    the lane somewhere to leak. Every run below has exactly one neighbour tile
+ *    of ordinary walkway (the Sky Tram, boxed in by the east spur, has two).
+ *  * **Rows two apart.** A serpentine whose rows are adjacent is a slab: the
+ *    return leg has to leave a one-tile gap so both lanes keep their rail and
+ *    the switchback is legible from the air.
+ *  * **The head is a dead end.** Its only walkable neighbour is the previous
+ *    queue tile, so the lane cannot start by walking out onto the midway.
+ *
+ * Lengths follow the crowd: `Guests` stands two abreast per tile and caps a
+ * queue at ~2.2x ride capacity, so the headline rides get 15-16 tiles (30-odd
+ * guests) and the gentle ones 4-7.
+ */
+interface QueueRun {
+  /** The ride this run serves — an id from `ATTRACTIONS`. */
+  ride: string;
+  /** Mouth tile: where the run meets the midway. */
+  from: readonly [number, number];
+  /** Legs from the mouth, `[dx, dz, count]`. The last tile laid is the head. */
+  legs: ReadonlyArray<readonly [number, number, number]>;
+  /**
+   * Gateway arches, `[x, z, rotation]`. An arch is 12 m wide with its legs on
+   * the outer tiles of its footprint and it may not stand *on* walkway, so a
+   * gate is planted alongside the run with a lit leg at the queue's edge —
+   * the same trick the promenade gateways in `dressPark` use.
+   */
+  gates: ReadonlyArray<readonly [number, number, number]>;
+}
+
+const QUEUE_RUNS: readonly QueueRun[] = [
+  // --- Comet Ridge -------------------------------------------------------
+  //
+  // The coaster and the swing are the two the establishing camera looks
+  // straight down on, so both get a full switchback laid out in the open
+  // regolith north of them: up the flank, across the top, and back down into
+  // the station. Fifteen and sixteen tiles — the longest lines in the park,
+  // which is what the headline attractions are supposed to look like.
+  {
+    ride: 'coaster-cometchaser',
+    from: [44, 33],
+    legs: [[0, -1, 6], [1, 0, 4], [0, 1, 2], [-1, 0, 2]],
+    gates: [[41, 30, 0]],
+  },
+  {
+    ride: 'ride-solarswing',
+    from: [50, 33],
+    legs: [[0, -1, 6], [1, 0, 5], [0, 1, 2], [-1, 0, 2]],
+    gates: [[52, 26, 0]],
+  },
+  // The drop tower's line runs west into open ground and turns back east at
+  // the far end, so the switchback is broadside to the gate camera rather than
+  // foreshortened, with an arch on each side of the mouth.
+  {
+    ride: 'ride-zerogdrop',
+    from: [36, 33],
+    legs: [[-1, 0, 3], [0, -1, 2], [1, 0, 6]],
+    gates: [[33, 34, 0], [34, 32, 0]],
+  },
+  {
+    ride: 'ride-orbitspinner',
+    from: [44, 36],
+    legs: [[0, 1, 4], [-1, 0, 1]],
+    gates: [[41, 41, 0]],
+  },
+  { ride: 'ride-skytram', from: [57, 40], legs: [[0, -1, 1], [-1, 0, 2]], gates: [[56, 40, 1]] },
+
+  // --- the heart ---------------------------------------------------------
+  //
+  // The wheel stands on the crossroads at the centre of every wide framing, so
+  // its line is the one that has to read: three legs off the promenade, out and
+  // back across the wheel's north face, with the gateway arch facing the spine.
+  {
+    ride: 'ride-observatory',
+    from: [49, 39],
+    legs: [[1, 0, 4], [0, 1, 2], [-1, 0, 3]],
+    gates: [[50, 38, 0]],
+  },
+
+  // --- the flanks --------------------------------------------------------
+  //
+  // Rocket Pups is already framed by the promenade arch at 42,45, so it takes
+  // a plain four-tile run up from the cross avenue rather than a second gate
+  // four metres from the first.
+  { ride: 'ride-rocketpups', from: [41, 46], legs: [[0, -1, 3]], gates: [] },
+  {
+    ride: 'ride-methaneflume',
+    from: [60, 37],
+    legs: [[1, 0, 4], [0, 1, 2], [-1, 0, 3]],
+    gates: [[61, 36, 0]],
+  },
+  {
+    ride: 'ride-cratercrawler',
+    from: [62, 49],
+    legs: [[1, 0, 3], [0, 1, 4]],
+    gates: [[63, 48, 0]],
+  },
+
+  // --- Founders Plaza ----------------------------------------------------
+  //
+  // Both plaza rides are entered off the square itself, so their lines wrap the
+  // outer corner: short, gated, and clear of the deck so the plaza keeps its
+  // shape.
+  { ride: 'ride-lunarcarousel', from: [38, 60], legs: [[-1, 0, 4], [0, 1, 2]], gates: [[35, 59, 0]] },
+  { ride: 'ride-moonhopper', from: [58, 60], legs: [[1, 0, 3], [0, 1, 1]], gates: [[58, 59, 0]] },
+];
+
+/**
+ * Lay every queue run and hand each ride its head tile as an entrance.
+ *
+ * Runs go down *after* the attractions (a run has to know the footprint is
+ * really there) and *before* the dressing, so a lamp that would have stood on
+ * a queue tile is simply skipped rather than blocking the line.
+ *
+ * The entrance is assigned rather than left to `pickAccess`: that ran at
+ * placement time, when the only walkway beside the ride was the midway, and it
+ * scores a promenade tile higher than the empty ground a queue is later built
+ * on. The tile it picked is not wasted — it becomes the exit if the ride does
+ * not already have a separate one.
+ */
+function layQueues(rideIds: ReadonlyMap<string, number>): void {
+  unlock(QUEUE);
+  for (const run of QUEUE_RUNS) {
+    let x = run.from[0];
+    let z = run.from[1];
+    let laid = placePath(QUEUE, x, z, { free: true }) ? 1 : 0;
+    for (const leg of run.legs) {
+      for (let i = 0; i < leg[2]; i++) {
+        x += leg[0];
+        z += leg[1];
+        if (placePath(QUEUE, x, z, { free: true })) laid += 1;
+      }
+    }
+    queueCount += laid;
+
+    const id = rideIds.get(run.ride);
+    const e = id === undefined ? undefined : state.entities.get(id);
+    // Terrain can refuse the last tile of a run; without a head there is no
+    // entrance to hand over and the ride keeps the midway tile it was given.
+    if (e && state.occupancy[tileKey(x, z)].kind === 'path') {
+      const head: TileCoord = { x, z };
+      const midway = e.entrance;
+      e.entrance = head;
+      if (midway && (!e.exit || (e.exit.x === head.x && e.exit.z === head.z))) e.exit = midway;
+    }
+
+    for (const gate of run.gates) put('sce-arch', gate[0], gate[1], gate[2]);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // 4 — shops & facilities
 // ---------------------------------------------------------------------------
 
@@ -331,14 +514,19 @@ const SERVICES: readonly SeedProp[] = [
 // ---------------------------------------------------------------------------
 
 function dressPark(): void {
-  // Arches in flanking pairs, three gateways up the promenade: the arrival
-  // mouth, the mid-park crossing and the thrill quarter.
+  // Arches in flanking pairs, two gateways up the promenade: the arrival mouth
+  // and the mid-park crossing.
   //
   // One arch is 12 m across with its legs on the outer tiles of its footprint,
   // so a pair either side of a walkway plants a lit leg at each verge and
   // frames the view through — which is exactly what a zone gateway has to do,
   // and it does it without standing *on* the deck and severing the route.
-  putAll('sce-arch', [[39, 73], [55, 73], [42, 45], [50, 45], [42, 33], [50, 33]]);
+  //
+  // The thrill-quarter pair that used to sit at 42,33 and 50,33 is gone: both
+  // landed on ride footprints and had never placed. The quarter is gated by the
+  // coaster and swing queue arches instead, which stand where guests actually
+  // enter it.
+  putAll('sce-arch', [[39, 73], [55, 73], [42, 45], [50, 45]]);
 
   verges('z', 79, 95, VERGE_W, VERGE_E, 3, 1);   // gate causeway
   verges('z', 74, 77, 44, 52, 3, 1);             // first widening
@@ -386,17 +574,21 @@ function dressPark(): void {
   // attraction to the next is a garden rather than a gap. Both definitions are
   // already instanced for use elsewhere, so every one of these costs nothing
   // but triangles — which is why the list stops where it does.
-  const grove: ReadonlyArray<readonly [number, number]> = [
+  //
+  // Listed per definition rather than as one alternating run: the bays these
+  // stand in are now threaded with queue line, and a run that alternates by
+  // index re-rolls every prop after it the moment one coordinate moves.
+  putAll('sce-crystal', [
     // the four bays inside the ring, packed in between the attractions
-    [42, 36], [42, 39], [43, 41], [39, 41], [51, 39], [54, 40], [51, 36], [54, 43],
-    [39, 50], [42, 52], [39, 53], [45, 51], [51, 53], [54, 50], [54, 53], [45, 53],
+    [42, 36], [44, 41], [51, 36], [39, 50], [39, 53], [51, 53], [54, 53],
     // and a thin scatter out in the basin, enough to say the crystal field
     // carries on past the fence without paying for a forest of it
-    [30, 30], [64, 30], [33, 41], [61, 34], [33, 58], [64, 66],
-  ];
-  for (let i = 0; i < grove.length; i++) {
-    put(i % 2 === 0 ? 'sce-crystal' : 'sce-glasstree', grove[i][0], grove[i][1]);
-  }
+    [30, 30], [33, 41], [33, 58],
+  ]);
+  putAll('sce-glasstree', [
+    [42, 39], [39, 41], [54, 40], [54, 43], [42, 52], [45, 51], [54, 50], [45, 53],
+    [64, 30], [61, 34], [64, 66],
+  ]);
 }
 
 // ---------------------------------------------------------------------------
@@ -417,11 +609,18 @@ export function seedLunaPrime(): void {
 
   placedCount = 0;
   skippedCount = 0;
+  queueCount = 0;
 
   dressPlaza();
   layNetwork();
 
-  for (const p of ATTRACTIONS) put(p.id, p.x, p.z, p.r ?? 0);
+  const rideIds = new Map<string, number>();
+  for (const p of ATTRACTIONS) {
+    const id = put(p.id, p.x, p.z, p.r ?? 0);
+    if (id >= 0) rideIds.set(p.id, id);
+  }
+  layQueues(rideIds);
+
   for (const p of SERVICES) put(p.id, p.x, p.z, p.r ?? 0);
 
   dressPark();
@@ -430,6 +629,6 @@ export function seedLunaPrime(): void {
 
   console.info(
     `[seed] Luna Prime opened: ${placedCount} structures ` +
-      `(${skippedCount} skipped), ${s.staff.size} crew`,
+      `(${skippedCount} skipped), ${queueCount} queue tiles, ${s.staff.size} crew`,
   );
 }
