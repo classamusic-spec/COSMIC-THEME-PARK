@@ -99,9 +99,54 @@ const _m0 = new THREE.Matrix4();
 const _m1 = new THREE.Matrix4();
 const _m2 = new THREE.Matrix4();
 const _up = new THREE.Vector3();
+const _zero = new THREE.Vector3();
 
 function clamp(v: number, a: number, b: number): number {
   return v < a ? a : v > b ? b : v;
+}
+
+// ---------------------------------------------------------------------------
+// Detail tiers
+// ---------------------------------------------------------------------------
+//
+// Every ride is authored once and built twice: a `near` pass with the full
+// machine, and a `far` pass that runs the *same* builder with `DETAIL` flipped.
+// The shared structural kit below reads the flag and swaps micro-detail for
+// silhouette — bolt rings and festoon bulbs vanish, lattice towers collapse to
+// tapered box columns, bulb strings become one continuous emissive bar, and
+// every surviving member is fattened to a minimum world thickness.
+//
+// The two results are hung off a `THREE.LOD` at build time, so the switch is
+// driven by the real render camera with no per-frame work in this module.
+//
+// The thickness floor is the load-bearing number. At 1600x900 with the game's
+// ~50 degree vertical fov a metre subtends `900 / (2 * d * tan(25 deg))` px, so
+// one pixel is about `d * 0.00104 m`. `d * 0.0016` is therefore ~1.5 px, which
+// is the width below which a lit member stops being a line and starts being a
+// crawling dotted stipple. `FAR_REF` is how far out the far tier is expected to
+// hold up — the whole park fits inside a 300 m establishing shot.
+
+type Detail = 'near' | 'far';
+
+let DETAIL: Detail = 'near';
+
+/** Distance in metres at which a ride swaps to its far tier. */
+const FAR_DIST = 120;
+/** Range the far tier is dimensioned for. */
+const FAR_REF = 320;
+/** Minimum world thickness of a surviving far-tier member, metres. */
+const FAR_THICK = Math.max(0.35, FAR_REF * 0.0016);
+/** Radius below which a member is noise at range and is dropped outright. */
+const FAR_DROP_R = 0.07;
+/** Radius floor for members the far tier keeps. */
+const FAR_MIN_R = FAR_THICK * 0.5;
+
+function far(): boolean {
+  return DETAIL === 'far';
+}
+/** Radial segment budget: a 4-sided prism is all that survives at range. */
+function segs(n: number): number {
+  return DETAIL === 'far' ? Math.min(n, 4) : n;
 }
 function lerp(a: number, b: number, t: number): number {
   return a + (b - a) * t;
@@ -235,6 +280,15 @@ class Part {
   readonly glass = new Bucket();
 
   merge(): PartGeo {
+    if (DETAIL === 'far' && this.struct.geos.length) {
+      // One fewer draw call per far tier. Past 120 m the only difference
+      // between the structural and painted packs is a roughness band nobody can
+      // resolve, and the painted material is the safer of the two out there:
+      // metalness 0.9 with a low sun goes near-black against the sky, which is
+      // exactly the "forest of identical sticks" read we are removing.
+      this.paint.geos.push(...this.struct.geos);
+      this.struct.geos.length = 0;
+    }
     return {
       struct: this.struct.merge(),
       paint: this.paint.merge(),
@@ -269,6 +323,8 @@ interface GroupSpec {
   /** Local origin of the group, so children can be authored around it. */
   origin: THREE.Vector3;
   geo: PartGeo;
+  /** Same assembly rebuilt by the `far` pass, or null if there is none. */
+  farGeo?: PartGeo | null;
 }
 
 interface InstSpec {
@@ -279,6 +335,10 @@ interface InstSpec {
 
 interface Blueprint {
   statics: PartGeo;
+  /** Statics rebuilt by the `far` pass. */
+  farStatics: PartGeo | null;
+  /** Local centre the LOD measures camera distance from — the envelope middle. */
+  lodCentre: THREE.Vector3;
   groups: GroupSpec[];
   insts: InstSpec[];
   radius: number;
@@ -335,11 +395,14 @@ class Build {
   finish(): Blueprint {
     return {
       statics: this.s.merge(),
+      farStatics: null,
+      lodCentre: new THREE.Vector3(),
       groups: this.groupOrder.map((g) => ({
         name: g.name,
         parent: g.parent,
         origin: g.origin,
         geo: g.part.merge(),
+        farGeo: null,
       })),
       insts: this.instOrder.map((i) => ({ name: i.name, count: i.count, geo: i.part.merge() })),
       radius: this.radius,
@@ -347,6 +410,29 @@ class Build {
       makeAnimator: this.makeAnimator,
     };
   }
+}
+
+function anyGeo(g: PartGeo | null | undefined): boolean {
+  return !!g && !!(g.struct || g.paint || g.glow || g.glass);
+}
+
+function disposeGeo(g: PartGeo | null | undefined): void {
+  if (!g) return;
+  g.struct?.dispose();
+  g.paint?.dispose();
+  g.glow?.dispose();
+  g.glass?.dispose();
+}
+
+/** Union of a part's merged bounding boxes, in the part's own local space. */
+function partBox(g: PartGeo | null, out: THREE.Box3): THREE.Box3 {
+  if (!g) return out;
+  for (const b of [g.struct, g.paint, g.glow, g.glass]) {
+    if (!b) continue;
+    if (!b.boundingBox) b.computeBoundingBox();
+    if (b.boundingBox) out.union(b.boundingBox);
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -424,14 +510,16 @@ function box(w: number, h: number, d: number): THREE.BufferGeometry {
 function cyl(
   rt: number, rb: number, h: number, seg = 10, open = false, t0 = 0, tl = TAU,
 ): THREE.BufferGeometry {
-  return new THREE.CylinderGeometry(rt, rb, h, seg, 1, open, t0, tl);
+  return new THREE.CylinderGeometry(rt, rb, h, segs(seg), 1, open, t0, tl);
 }
 function sph(
   r: number, w = 8, h = 6, ps = 0, pl = TAU, ts = 0, tl = Math.PI,
 ): THREE.BufferGeometry {
+  if (DETAIL === 'far') return new THREE.SphereGeometry(r, Math.min(w, 6), Math.min(h, 4), ps, pl, ts, tl);
   return new THREE.SphereGeometry(r, w, h, ps, pl, ts, tl);
 }
 function tor(r: number, tube: number, rs = 5, ts = 24, arc = TAU): THREE.BufferGeometry {
+  if (DETAIL === 'far') return new THREE.TorusGeometry(r, Math.max(tube, FAR_MIN_R * 0.6), 3, Math.min(ts, 20), arc);
   return new THREE.TorusGeometry(r, tube, rs, ts, arc);
 }
 
@@ -456,6 +544,14 @@ function strut(
   bx: number, by: number, bz: number,
   r: number, colour: number, seg = 6, open = true,
 ): void {
+  if (DETAIL === 'far') {
+    // Wires, festoon runs and secondary bracing are sub-pixel at range: drawing
+    // them is what produced the crawling stipple the panel flagged. Drop them,
+    // and fatten whatever is left until it reads as a line.
+    if (r < FAR_DROP_R) return;
+    r = Math.max(r, FAR_MIN_R);
+    seg = 4;
+  }
   _v0.set(bx - ax, by - ay, bz - az);
   const len = _v0.length();
   if (len < 1e-4) return;
@@ -478,6 +574,29 @@ function strutV(bk: Bucket, a: THREE.Vector3, b: THREE.Vector3, r: number, colou
 // ---------------------------------------------------------------------------
 
 /**
+ * A tapered four-sided column between two points — the far tier's answer to a
+ * lattice. One prism of sixteen triangles replaces upwards of a hundred struts
+ * and reads as a solid leg instead of dissolving into aliased sticks.
+ */
+function farColumn(
+  bk: Bucket, a: THREE.Vector3, b: THREE.Vector3,
+  r0: number, r1: number, colour: number,
+): void {
+  _v0.copy(b).sub(a);
+  const len = _v0.length();
+  if (len < 0.2) return;
+  const g = new THREE.CylinderGeometry(
+    Math.max(r1, FAR_MIN_R), Math.max(r0, FAR_MIN_R), len, 4, 1, false, Math.PI * 0.25,
+  );
+  _v1.copy(_v0).normalize();
+  _q0.setFromUnitVectors(UP, _v1);
+  _v0.set((a.x + b.x) * 0.5, (a.y + b.y) * 0.5, (a.z + b.z) * 0.5);
+  _m0.compose(_v0, _q0, ONE);
+  g.applyMatrix4(_m0);
+  bk.add(g, colour, 1, [1, clamp(len * 0.3, 0.6, 6)]);
+}
+
+/**
  * A square-section truss between two points: four chords, perimeter battens
  * at every bay, an X-brace on each of the four faces per bay, and a gusset
  * plate at every node. This is the single most reused function in the file —
@@ -492,6 +611,10 @@ function truss(
     braceR?: number; colour?: number; gussets?: boolean; braceColour?: number;
   },
 ): void {
+  if (far()) {
+    farColumn(bk, a, b, opt.w0 * 1.15, (opt.w1 ?? opt.w0) * 1.15, opt.colour ?? PAL.metal);
+    return;
+  }
   const w1 = opt.w1 ?? opt.w0;
   const braceR = opt.braceR ?? opt.chordR * 0.55;
   const colour = opt.colour ?? PAL.metal;
@@ -565,7 +688,7 @@ function latticeTower(
   truss(bk, new THREE.Vector3(x, y0, z), new THREE.Vector3(x, y0 + height, z), {
     w0: opt.w0, w1: opt.w1, bays: opt.bays, chordR: opt.chordR, colour: opt.colour,
   });
-  if (opt.feet === false) return;
+  if (opt.feet === false || far()) return;
   const spread = opt.w0 * 2.5;
   for (let c = 0; c < 4; c++) {
     const ang = (c / 4) * TAU + Math.PI / 4;
@@ -623,6 +746,15 @@ function bent(
   const spread = clamp(0.7 + Math.max(0, h - 8) * 0.055, 0.7, 2.4);
   const topHalf = Math.min(0.26, spread);
 
+  if (far()) {
+    // One tapered column, wide at the footing, under the spine. Everything the
+    // bent has above that — ties, X panels, saddle, collars, anchor bolts — is
+    // below a pixel at this range and only ever contributed shimmer.
+    farColumn(bk, new THREE.Vector3(head.x, ground, head.z), head, spread * 0.8, 0.3, colour);
+    bk.add(at(box(plate * 1.6, 0.3, plate * 1.6), head.x, ground + 0.15, head.z), PAL.darkMetal, 1, 1.2);
+    return { head: head.clone(), side, spread, ground };
+  }
+
   const topL = new THREE.Vector3().copy(head).addScaledVector(side, topHalf);
   const topR = new THREE.Vector3().copy(head).addScaledVector(side, -topHalf);
   const botL = new THREE.Vector3(head.x + side.x * spread, ground, head.z + side.z * spread);
@@ -679,6 +811,7 @@ function bent(
 
 /** Longitudinal bracing between two neighbouring bents — the ladder run. */
 function bentTie(bk: Bucket, a: Bent, b: Bent): void {
+  if (far()) return;
   const ground = Math.max(a.ground, b.ground);
   const top = Math.min(a.head.y, b.head.y) - ground;
   if (top < 2.6) return;
@@ -699,6 +832,7 @@ function boltRing(
   bk: Bucket, cx: number, cy: number, cz: number,
   radius: number, count: number, r: number, colour: number = PAL.metal,
 ): void {
+  if (far()) return;
   for (let i = 0; i < count; i++) {
     const a = (i / count) * TAU;
     bk.add(at(cyl(r, r * 1.25, r * 1.6, 6), cx + Math.cos(a) * radius, cy, cz + Math.sin(a) * radius),
@@ -712,6 +846,14 @@ function bulbRing(
   radius: number, count: number, r: number, colour: number, inten: number,
   yWave = 0,
 ): void {
+  if (far()) {
+    // One unbroken emissive ring. A string of 24 sub-pixel bulbs at 150 m is a
+    // crawling dotted line; a continuous torus of the same total flux is the
+    // clean lit rim the shape actually has.
+    bk.add(at(tor(radius, Math.max(r, FAR_MIN_R * 0.7), 3, 20), cx, cy, cz, Math.PI / 2),
+      colour, inten * 0.7, [1, 4]);
+    return;
+  }
   for (let i = 0; i < count; i++) {
     const a = (i / count) * TAU;
     const y = cy + (yWave ? Math.sin(a * 6) * yWave : 0);
@@ -727,6 +869,21 @@ function bulbLine(
   bx: number, by: number, bz: number,
   count: number, r: number, colour: number, inten: number, sag = 0,
 ): void {
+  if (far()) {
+    // Same trade as bulbRing: one continuous bar rather than a dotted crawl.
+    // The bar is fatter than the bulbs, so the intensity comes down to keep the
+    // same amount of light going into bloom.
+    _v0.set(bx - ax, by - ay, bz - az);
+    const len = _v0.length();
+    if (len < 0.3) return;
+    const tr = Math.max(r, FAR_MIN_R * 0.7);
+    const g = new THREE.CylinderGeometry(tr, tr, len, 4, 1, true);
+    _q0.setFromUnitVectors(UP, _v1.copy(_v0).normalize());
+    _v0.set((ax + bx) * 0.5, (ay + by) * 0.5 - sag * 0.5, (az + bz) * 0.5);
+    g.applyMatrix4(_m0.compose(_v0, _q0, ONE));
+    bk.add(g, colour, inten * 0.55, [1, clamp(len * 0.4, 1, 8)]);
+    return;
+  }
   for (let i = 0; i <= count; i++) {
     const t = i / count;
     const droop = sag * Math.sin(t * Math.PI);
@@ -745,6 +902,18 @@ function canopy(
   rOuter: number, rInner: number, rise: number, gores: number,
   cA: number, cB: number,
 ): void {
+  if (far()) {
+    // The scalloped gores merge into one cone at range; keep the cone and the
+    // brass rim, drop the valance beads and the seam battens.
+    // Explicit segment counts: a canopy's round silhouette is the thing that
+    // still reads at range, so this is the one shape that does not get cut to
+    // four sides.
+    bkPaint.add(at(new THREE.CylinderGeometry(rInner, rOuter, rise, 10, 1, true), cx, cy + rise * 0.5, cz),
+      cA, 1, [3, 1]);
+    bkPaint.add(at(new THREE.CylinderGeometry(rOuter * 0.99, rOuter * 0.99, 0.14, 10), cx, cy + 0.07, cz),
+      cB, 1, [3, 1]);
+    return;
+  }
   const g0 = TAU / gores;
   for (let i = 0; i < gores; i++) {
     const th = i * g0;
@@ -775,6 +944,9 @@ function canopy(
 function railing(
   bk: Bucket, pts: THREE.Vector3[], h: number, colour: number, closed = false,
 ): void {
+  // A 1 m handrail of 9 cm tube is a tenth of a pixel at 150 m and contributed
+  // nothing but shimmer. The far tier has no railings.
+  if (far()) return;
   const n = closed ? pts.length : pts.length - 1;
   const postR = 0.045;
   for (let i = 0; i < n; i++) {
@@ -812,6 +984,13 @@ function stairs(
   const put = (g: THREE.BufferGeometry, lx: number, ly: number, lz: number): void => {
     at(g, x + lx * cos - lz * sin, y + ly, z + lx * sin + lz * cos, 0, rotY, 0);
   };
+  if (far()) {
+    // A 0.18 m tread is a third of a pixel at 150 m. One wedge holds the mass.
+    const wedge = box(width, steps * rise, steps * run);
+    put(wedge, 0, steps * rise * 0.5, -steps * run * 0.5 + run * 0.5);
+    bkPaint.add(wedge, PAL.deckShadow, 1, 1.2);
+    return;
+  }
   for (let i = 0; i < steps; i++) {
     const t = box(width, 0.06, run);
     put(t, 0, i * rise + rise, -i * run);
@@ -850,6 +1029,13 @@ function basePad(
   const top = 0.42;
   P.add(at(box(w, 0.36, d), cx, 0.18, cz), PAL.slab, 1, [w * 0.4, d * 0.4]);
   P.add(at(box(w + 0.34, 0.13, d + 0.34), cx, 0.4, cz), PAL.deckDark, 1, [w * 0.4, d * 0.4]);
+  if (far()) {
+    // Keep the slab and its lip — that is the whole read at range — plus the
+    // accent kick strip, which is the only part of the chevron run that
+    // survives as colour rather than as noise.
+    P.add(at(box(w * 0.9, 0.1, 0.16), cx, top + 0.05, cz + d * 0.5 + 0.14), accent, 1, [w * 0.4, 1]);
+    return top;
+  }
   // Chevron stripe around the lip.
   const per = [
     { len: w, ax: 1, off: d * 0.5 + 0.1 },
@@ -897,6 +1083,12 @@ function signPanel(
     at(g, x + lx * cos - lz * sin, y + ly, z + lx * sin + lz * cos, 0, rotY, 0);
 
   bkPaint.add(put(box(w, h, 0.16), 0, 0), face, 1, [w * 0.5, h * 0.5]);
+  if (far()) {
+    // The lettering and the bulb border are what a sign board is close up. At
+    // range it is a lit rectangle, so that is exactly what gets built.
+    bkGlow.add(put(box(w - 0.34, h - 0.3, 0.08), 0, 0, 0.13), glowHue, 1.9, 1);
+    return;
+  }
   // Frame.
   bkStruct.add(put(box(w + 0.16, 0.12, 0.24), 0, h * 0.5 + 0.06), PAL.brass, 1, [w * 0.5, 1]);
   bkStruct.add(put(box(w + 0.16, 0.12, 0.24), 0, -h * 0.5 - 0.06), PAL.brass, 1, [w * 0.5, 1]);
@@ -930,6 +1122,11 @@ function signPanel(
 
 /** A warning strobe with a guard cage — small, but it sells "machine". */
 function strobe(bkGlow: Bucket, bkStruct: Bucket, x: number, y: number, z: number, hue: number): void {
+  if (far()) {
+    // Lamp only, sized so it is still a lamp and not a flickering half-pixel.
+    bkGlow.add(at(sph(Math.max(0.13, FAR_MIN_R * 0.9), 5, 4), x, y, z), hue, 3.0, 0.5);
+    return;
+  }
   bkGlow.add(at(sph(0.13, 6, 4), x, y, z), hue, 3.6, 0.5);
   bkStruct.add(at(cyl(0.16, 0.19, 0.07, 6), x, y - 0.14, z), PAL.darkMetal, 1, 0.5);
   for (let i = 0; i < 3; i++) {
@@ -1002,6 +1199,26 @@ function station(
   P.add(put(box(w, 0.04, 0.26), 0, 0.08, -d * 0.5 + 0.2), accent, 1, [w * 0.5, 1]);
 
   const ph = 2.55;
+  if (far()) {
+    // Deck, a slab of canopy on four fat legs, and one lit strip under it. The
+    // striped roof still reads as stripes because the accent band survives.
+    if (roof) {
+      const rw = w + 0.9;
+      const rd = d + 0.9;
+      for (const sx of [-1, 1]) {
+        for (const sz of [-1, 1]) {
+          S.add(put(new THREE.CylinderGeometry(FAR_MIN_R, FAR_MIN_R, ph, 4),
+            sx * (w * 0.5 - 0.35), ph * 0.5 + 0.05, sz * (d * 0.5 - 0.35)), PAL.metal, 1, [1, 2]);
+        }
+      }
+      P.add(put(box(rw, 0.26, rd), 0, ph + 0.18, 0), PAL.deck, 1, [rw * 0.4, rd * 0.4]);
+      P.add(put(box(rw, 0.12, rd * 0.34), 0, ph + 0.34, 0), accent, 1, [rw * 0.4, 1]);
+      G.add(put(box(w * 0.8, 0.09, 0.22), 0, ph - 0.04, 0), glowHue, 1.6, [3, 1]);
+    } else {
+      G.add(put(box(w * 0.85, 0.08, 0.2), 0, 0.12, d * 0.5 - 0.34), glowHue, 1.5, [3, 1]);
+    }
+    return;
+  }
   if (!roof) {
     // Rides whose arms sweep low get bollard lights instead of a canopy.
     for (const s of [-1, 1]) {
@@ -1066,6 +1283,14 @@ function queueRun(
   const S = b.s.struct;
   const cos = Math.cos(rotY);
   const sin = Math.sin(rotY);
+  if (far()) {
+    // Just the floor plate. `railing()` already refuses to build at this tier,
+    // so the switchback would otherwise be an invisible no-op block.
+    b.s.paint.add(at(box(w + 0.5, 0.1, lanes * 1.15 + 0.6),
+      x + 0 * cos - (lanes * 1.15 * 0.5) * sin, 0.05, z + 0 * sin + (lanes * 1.15 * 0.5) * cos, 0, rotY, 0),
+      PAL.deckDark, 1, [w * 0.4, lanes * 0.5]);
+    return;
+  }
   const pts: THREE.Vector3[] = [];
   const wp = (lx: number, lz: number): THREE.Vector3 =>
     new THREE.Vector3(x + lx * cos - lz * sin, 0.05, z + lx * sin + lz * cos);
@@ -1224,6 +1449,72 @@ function tubeThrough(pts: THREE.Vector3[], r: number, closed: boolean, radial = 
 }
 
 /**
+ * The far tier of a coaster.
+ *
+ * The near track is right and it is what the ride shot wants; it is also what
+ * turned the headline coaster into a dashed red scribble over a forest of
+ * identical sticks in the establishing frame. Full swept-track density at
+ * 150 m is sub-pixel noise: the ties alias, the two rails beat against each
+ * other, the bent lattice breaks into stipple, and the emissive strip — which
+ * is per-tie — samples as a dotted line rather than a continuous one.
+ *
+ * So at range the track is rebuilt from the *same* frame as:
+ *
+ *   * one spine, decimated to every 4th sample, `FAR_THICK` (0.51 m) across,
+ *     which is ~1.5 px at 320 m and cannot fall below a line;
+ *   * two rails on the same decimated samples, fattened to match;
+ *   * no ties at all;
+ *   * tapered box columns at 3x the near bent spacing;
+ *   * a single unbroken emissive tube running the whole circuit.
+ */
+function farTrack(
+  bk: Bucket, bkGlow: Bucket, f: TrackFrame,
+  SP: THREE.Vector3[], L: THREE.Vector3[], R: THREE.Vector3[],
+  opt: { gauge: number; railR: number; colour: number; spine: number; ground: number; supports?: boolean; glowHue?: number },
+  n: number, perSample: number,
+): void {
+  const step = 4;
+  const idx: number[] = [];
+  for (let i = 0; i <= n; i += step) idx.push(i);
+  if (idx[idx.length - 1] !== n) idx.push(n);
+  if (idx.length < 4) return;
+  const pick = (src: THREE.Vector3[]): THREE.Vector3[] => idx.map((i) => src[i]);
+
+  const dSP = pick(SP);
+  const dS = pick(f.S);
+  const dU = pick(f.U);
+
+  const halfFar = FAR_THICK * 0.5;
+  bk.add(boxBeam(dSP, dS, dU, halfFar, halfFar), PAL.metalDim, 1, 1);
+  const railR = Math.max(opt.railR, FAR_THICK * 0.38);
+  bk.add(tubeThrough(pick(L), railR, false, 4), opt.colour, 1, [1, 12]);
+  bk.add(tubeThrough(pick(R), railR, false, 4), opt.colour, 1, [1, 12]);
+
+  // One continuous lit tube welded under the spine. This is the line that has
+  // to survive to the horizon — the near tier's emissive is a strobe every
+  // other bent, which is precisely the dashed red scribble the panel saw.
+  //
+  // Swept open rather than closed: a closed track frame samples its first and
+  // last point at the same place, and handing that duplicate to a closed
+  // CatmullRom produces a zero-length segment with undefined normals. The two
+  // ends meet anyway, so the tube reads as one unbroken loop.
+  bkGlow.add(tubeThrough(dSP, FAR_THICK * 0.3, false, 4), opt.glowHue ?? PAL.custard, 2.2, [1, 24]);
+
+  if (opt.supports === false) return;
+  // 3x the near tier's ~4.5 m bent spacing, expressed in decimated samples.
+  const supStride = Math.max(2, Math.round(4.5 / perSample)) * 3;
+  const m = Math.max(1, Math.round(supStride / step));
+  const foot = new THREE.Vector3();
+  for (let k = m >> 1; k < idx.length; k += m) {
+    const p = dSP[k];
+    if (p.y - opt.ground < 1.6) continue;
+    foot.set(p.x, opt.ground, p.z);
+    farColumn(bk, foot, p, clamp((p.y - opt.ground) * 0.045, 0.3, 0.85), 0.28, PAL.metalDim);
+    bk.add(at(box(1.5, 0.3, 1.5), p.x, opt.ground + 0.15, p.z), PAL.darkMetal, 1, 1.2);
+  }
+}
+
+/**
  * Full coaster track: two running rails riding a box spine on webbed cross
  * ties, support bents down to the ground, and tie-in bents wherever the track
  * climbs above 20 m.
@@ -1235,7 +1526,10 @@ function tubeThrough(pts: THREE.Vector3[], r: number, closed: boolean, radial = 
  */
 function railTrack(
   b: Build, bk: Bucket, bkGlow: Bucket, f: TrackFrame,
-  opt: { gauge: number; railR: number; colour: number; spine: number; ground: number; supports?: boolean; tieColour?: number },
+  opt: {
+    gauge: number; railR: number; colour: number; spine: number; ground: number;
+    supports?: boolean; tieColour?: number; glowHue?: number;
+  },
 ): void {
   const n = f.P.length - 1;
   const len = f.curve.getLength();
@@ -1251,6 +1545,12 @@ function railTrack(
     R.push(new THREE.Vector3().copy(f.P[i]).addScaledVector(f.S[i], -hw));
     SP.push(new THREE.Vector3().copy(f.P[i]).addScaledVector(f.U[i], -drop));
   }
+
+  if (far()) {
+    farTrack(bk, bkGlow, f, SP, L, R, opt, n, perSample);
+    return;
+  }
+
   bk.add(tubeThrough(L, opt.railR, false, 6), opt.colour, 1, [1, 40]);
   bk.add(tubeThrough(R, opt.railR, false, 6), opt.colour, 1, [1, 40]);
   bk.add(boxBeam(SP, f.S, f.U, half, half), PAL.metalDim, 1, 1);
@@ -1603,6 +1903,25 @@ function buildObservatory(b: Build): void {
   const WG = wheel.glow;
   const WP = wheel.paint;
 
+  const SPOKES = 16;
+  if (far()) {
+    // Rim only, at the thickness floor, plus a continuous lit ring where the
+    // 64-bulb string was — the string is what turned into dotted crawl. The
+    // inner spoke ring and all 32 tension rods are gone; 16 fattened spokes
+    // carry the wheel-ness of the silhouette on their own.
+    for (const sz of [-1.5, 1.5]) {
+      WS.add(at(new THREE.TorusGeometry(R, FAR_THICK * 0.55, 3, 28), 0, 0, sz), PAL.metal, 1, [1, 16]);
+    }
+    WS.add(at(cyl(0.95, 0.95, 3.4, 8), 0, 0, 0, Math.PI / 2), PAL.metal, 1, [2, 2]);
+    for (let i = 0; i < SPOKES; i++) {
+      const a = (i / SPOKES) * TAU;
+      strut(WS, Math.cos(a) * 0.9, Math.sin(a) * 0.9, 0, Math.cos(a) * R, Math.sin(a) * R, 0,
+        FAR_MIN_R, PAL.metalDim, 4);
+    }
+    WG.add(at(new THREE.TorusGeometry(R, FAR_THICK * 0.34, 3, 28), 0, 0, 0), PAL.custard, 2.4, [1, 16]);
+    WG.add(at(new THREE.TorusGeometry(R - 0.75, FAR_THICK * 0.26, 3, 24), 0, 0, 1.62), glowHue, 2.0, [1, 14]);
+    WG.add(at(new THREE.TorusGeometry(R - 0.75, FAR_THICK * 0.26, 3, 24), 0, 0, -1.62), glowHue, 2.0, [1, 14]);
+  } else {
   for (const sz of [-1.5, 1.5]) {
     WS.add(at(tor(R, 0.19, 5, 64), 0, 0, sz), PAL.metal, 1, [1, 24]);
     WS.add(at(tor(R - 0.75, 0.1, 4, 48), 0, 0, sz), PAL.metalDim, 1, [1, 20]);
@@ -1612,7 +1931,6 @@ function buildObservatory(b: Build): void {
   WP.add(at(cyl(1.15, 1.15, 0.3, 14), 0, 0, -1.6, Math.PI / 2), accent, 1, 1.2);
   boltRing(WS, 0, 0, 1.78, 0.85, 12, 0.055);
 
-  const SPOKES = 16;
   for (let i = 0; i < SPOKES; i++) {
     const a = (i / SPOKES) * TAU;
     const rx = Math.cos(a) * R;
@@ -1637,6 +1955,7 @@ function buildObservatory(b: Build): void {
       WG.add(at(sph(0.09, 6, 4), Math.cos(a) * (R - 0.75), Math.sin(a) * (R - 0.75), -1.62),
         glowHue, 2.6, 0.5);
     }
+  }
   }
 
   // --- gondolas -----------------------------------------------------------
@@ -3305,8 +3624,22 @@ function coasterCar(p: Part, accent: number, glow: number, lead: boolean): void 
     cowl.scale(1.05, 1.0, 0.85);
     CP.add(at(cowl, 0, 0.86, -1.24, -Math.PI / 2), accent, 1, 1.2);
     CP.add(at(box(1.26, 0.2, 0.5), 0, 1.24, -1.15), PAL.deck, 1, 1.0);
-    CG.add(at(sph(0.1, 6, 4), 0.34, 0.92, -1.72), PAL.custard, 3.4, 0.4);
-    CG.add(at(sph(0.1, 6, 4), -0.34, 0.92, -1.72), PAL.custard, 3.4, 0.4);
+    // Headlights and taillights.
+    //
+    // The train animates correctly and has done since it was built; it was
+    // simply invisible in every dark frame, so a moving 4-car train read as an
+    // empty circuit. A lamp pair at each end at intensity 4.0 is the cheapest
+    // thing in the file that makes the ride read as *running* from the skyline
+    // camera — a bright white dash chasing a red one round the track.
+    for (const sx of [-1, 1]) {
+      CG.add(at(sph(0.15, 7, 5), sx * 0.36, 0.94, -1.72), 0xfff4e0, 4.0, 0.4);
+      CG.add(at(sph(0.13, 7, 5), sx * 0.4, 0.94, 1.3), PAL.red, 4.0, 0.4);
+    }
+    // Housings, so the lamps sit in something by day rather than floating.
+    for (const sx of [-1, 1]) {
+      CS.add(at(cyl(0.17, 0.19, 0.12, 8), sx * 0.36, 0.94, -1.62, Math.PI / 2), PAL.darkMetal, 1, 0.5);
+      CS.add(at(cyl(0.15, 0.17, 0.1, 8), sx * 0.4, 0.94, 1.24, Math.PI / 2), PAL.darkMetal, 1, 0.5);
+    }
     // Coupler bar reaching back to the car behind, so the train reads as one
     // machine rather than as a queue of pods.
     CS.add(at(cyl(0.07, 0.07, 0.55, 6), 0, 0.5, 1.62, Math.PI / 2), PAL.darkMetal, 1, 0.6);
@@ -3347,7 +3680,7 @@ function buildCoaster(
   const f = frameCurve(pts, true, 1.35, 6);
   railTrack(b, S, G, f, {
     gauge: opt.gauge, railR: 0.11, colour: PAL.metal, spine: 0.26, ground: top,
-    tieColour: PAL.darkMetal,
+    tieColour: PAL.darkMetal, glowHue,
   });
 
   // Station house straddling the boarding stretch.
@@ -3357,6 +3690,22 @@ function buildCoaster(
   const sw = Math.abs(sx1 - sx0);
   const sy = top + opt.stationY;
   P.add(at(box(sw, 0.45, 5.4), scx, sy - 0.3, opt.stationZ), PAL.deckDark, 1, [sw * 0.4, 2]);
+  if (far()) {
+    // Deck, canopy slab with its accent band, one lit strip and the peak
+    // marker. The striped canopy is the station's whole read from the wide
+    // camera and it survives; the posts, festoon and stair flight do not.
+    P.add(at(box(sw, 0.3, 5.4), scx, sy + 0.08, opt.stationZ), PAL.deck, 1, [sw * 0.4, 2]);
+    for (const sz of [-1, 1]) {
+      S.add(at(new THREE.CylinderGeometry(FAR_MIN_R, FAR_MIN_R, sy - top + 3.2, 4),
+        scx, top + (sy - top + 3.2) * 0.5, opt.stationZ + sz * 2.5), PAL.metalDim, 1, [1, 3]);
+    }
+    P.add(at(box(sw + 1.2, 0.3, 6.4), scx, sy + 3.3, opt.stationZ), PAL.deck, 1, [sw * 0.4, 2]);
+    P.add(at(box(sw + 1.2, 0.16, 2.1), scx, sy + 3.5, opt.stationZ), accent, 1, [sw * 0.4, 1]);
+    G.add(at(box(sw * 0.85, 0.12, 0.3), scx, sy + 3.1, opt.stationZ), glowHue, 1.8, [3, 1]);
+    let peak = pts[0];
+    for (const p of pts) if (p.y > peak.y) peak = p;
+    strobe(G, S, peak.x, peak.y + 1.6, peak.z, PAL.red);
+  } else {
   for (const sz of [-1, 1]) {
     P.add(at(box(sw, 0.14, 1.7), scx, sy, opt.stationZ + sz * 1.85), PAL.deck, 1, [sw * 0.4, 1]);
     P.add(at(box(sw, 0.05, 0.24), scx, sy + 0.09, opt.stationZ + sz * 1.1), accent, 1, [sw * 0.4, 1]);
@@ -3386,12 +3735,15 @@ function buildCoaster(
   G.add(at(box(sw * 0.85, 0.05, 0.16), scx, sy + 3.16, opt.stationZ), glowHue, 2.2, [3, 1]);
   signPanel(P, G, S, scx, sy + 4.6, opt.stationZ + 3.3, 0, Math.min(sw * 0.8, 7), 1.7, accent, glowHue, b.rng);
   stairs(P, S, scx, top + 0.4, opt.stationZ + 3.0, 0, Math.round((sy - top - 0.4) / 0.18), 1.8, PAL.deck);
+  }
 
   // Peak marker so the skyline reads at night.
   let hi = pts[0];
   for (const p of pts) if (p.y > hi.y) hi = p;
-  strobe(G, S, hi.x, hi.y + 1.6, hi.z, PAL.red);
-  S.add(at(cyl(0.06, 0.06, 1.4, 6), hi.x, hi.y + 0.9, hi.z), PAL.metal, 1, 1);
+  if (!far()) {
+    strobe(G, S, hi.x, hi.y + 1.6, hi.z, PAL.red);
+    S.add(at(cyl(0.06, 0.06, 1.4, 6), hi.x, hi.y + 0.9, hi.z), PAL.metal, 1, 1);
+  }
 
   const train = b.inst('train', opt.cars);
   coasterCar(train, accent, glowHue, true);
@@ -3569,10 +3921,47 @@ function blueprintFor(defId: string): Blueprint {
   if (hit) return hit;
   const raw = getDef(defId);
   const def: RideDef = raw && raw.category === 'ride' ? raw : { ...FALLBACK_DEF, id: defId };
-  const b = new Build(def, hashId(defId));
   const fn = BUILDERS[defId] ?? buildGeneric;
+
+  DETAIL = 'near';
+  const b = new Build(def, hashId(defId));
   fn(b);
   const bp = b.finish();
+
+  // Second pass, same builder, same seed, `DETAIL` flipped. Everything in the
+  // structural kit reads the flag, so this costs one more build at init and
+  // nothing per frame. A builder that cannot survive the far pass simply does
+  // not get a far tier — it is an optimisation, never a correctness dependency.
+  try {
+    DETAIL = 'far';
+    const bf = new Build(def, hashId(defId));
+    fn(bf);
+    const lo = bf.finish();
+    bp.farStatics = anyGeo(lo.statics) ? lo.statics : null;
+    if (!bp.farStatics) disposeGeo(lo.statics);
+    const byName = new Map(lo.groups.map((g) => [g.name, g.geo]));
+    for (const g of bp.groups) {
+      const fg = byName.get(g.name);
+      byName.delete(g.name);
+      if (anyGeo(fg)) g.farGeo = fg;
+      else disposeGeo(fg);
+    }
+    // Anything the far pass produced that the near pass has no slot for.
+    for (const leftover of byName.values()) disposeGeo(leftover);
+    for (const i of lo.insts) disposeGeo(i.geo);
+  } catch (err) {
+    console.warn(`[rides] far tier for ${defId} failed; drawing near geometry at all ranges`, err);
+    bp.farStatics = null;
+    for (const g of bp.groups) g.farGeo = null;
+  } finally {
+    DETAIL = 'near';
+  }
+
+  // The LOD measures from the middle of the envelope, not from the pad, so a
+  // 35 m coaster does not switch tiers a whole envelope early.
+  const bb = partBox(bp.statics, new THREE.Box3().makeEmpty());
+  if (!bb.isEmpty()) bb.getCenter(bp.lodCentre);
+
   blueprints.set(defId, bp);
   return bp;
 }
@@ -3593,6 +3982,40 @@ function addStatics(geo: PartGeo, target: THREE.Object3D): void {
   if (geo.paint) target.add(mkMesh(geo.paint, paintMat as THREE.Material));
   if (geo.glow) target.add(mkMesh(geo.glow, glowMat as THREE.Material));
   if (geo.glass) target.add(mkMesh(geo.glass, glassMat as THREE.Material));
+}
+
+/**
+ * Hang a near/far pair off a `THREE.LOD`.
+ *
+ * `WebGLRenderer.projectObject` calls `LOD.update(camera)` for every visible
+ * LOD in the graph, so the switch is driven by the real render camera with no
+ * per-frame work in this module and no plumbing through `animate()` — which
+ * matters, because `EntityRenderer` stops calling `animate()` on distant rides
+ * entirely. The node sits at the envelope centre and each tier counter-offsets,
+ * so the distance three.js measures is to the middle of the machine rather than
+ * to its foundation slab.
+ */
+function addLevels(
+  near: PartGeo, farGeo: PartGeo | null | undefined,
+  centre: THREE.Vector3, target: THREE.Object3D,
+): void {
+  if (!anyGeo(farGeo)) {
+    addStatics(near, target);
+    return;
+  }
+  const lod = new THREE.LOD();
+  lod.position.copy(centre);
+  const a = new THREE.Group();
+  const b = new THREE.Group();
+  a.position.copy(centre).negate();
+  b.position.copy(centre).negate();
+  addStatics(near, a);
+  addStatics(farGeo as PartGeo, b);
+  lod.addLevel(a, 0);
+  // 8% hysteresis: the establishing camera drifts, and a ride sitting exactly
+  // on the threshold would otherwise pop tier every other frame.
+  lod.addLevel(b, FAR_DIST, 0.08);
+  target.add(lod);
 }
 
 function addInstanced(geo: PartGeo, count: number, target: THREE.Object3D): THREE.InstancedMesh[] {
@@ -3623,12 +4046,14 @@ class RigImpl implements Rig {
 
   constructor(bp: Blueprint) {
     this.root.name = 'ride';
-    addStatics(bp.statics, this.root);
+    addLevels(bp.statics, bp.farStatics, bp.lodCentre, this.root);
     for (const g of bp.groups) {
       const grp = new THREE.Group();
       grp.name = g.name;
       grp.position.copy(g.origin);
-      addStatics(g.geo, grp);
+      // A moving assembly measures from its own pivot, which is where the
+      // machine actually is — the wheel hub, the arm boss, the turntable.
+      addLevels(g.geo, g.farGeo, _zero, grp);
       this.groups.set(g.name, grp);
     }
     // Parent after creation so declaration order does not matter.
@@ -3717,13 +4142,12 @@ export function buildRideModel(defId: string): RideModel {
 /** Free every cached ride geometry and the four shared bucket materials. */
 export function disposeRideModels(): void {
   for (const bp of blueprints.values()) {
-    const all: PartGeo[] = [bp.statics, ...bp.groups.map((g) => g.geo), ...bp.insts.map((i) => i.geo)];
-    for (const g of all) {
-      g.struct?.dispose();
-      g.paint?.dispose();
-      g.glow?.dispose();
-      g.glass?.dispose();
-    }
+    const all: (PartGeo | null | undefined)[] = [
+      bp.statics, bp.farStatics,
+      ...bp.groups.map((g) => g.geo), ...bp.groups.map((g) => g.farGeo),
+      ...bp.insts.map((i) => i.geo),
+    ];
+    for (const g of all) disposeGeo(g);
   }
   blueprints.clear();
   structMat?.dispose();

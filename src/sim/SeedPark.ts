@@ -21,7 +21,11 @@
  *     fountain at its heart, crystal and glass trees standing *in* the deck
  *     rather than around its edge, and the Lunar Carousel and Moon Hopper
  *     facing each other across it. This is the destination, not a wide bit of
- *     corridor.
+ *     corridor. The planting that stands in the deck is authored as **beds** —
+ *     rectangles at least two tiles across, filled edge to edge — because a
+ *     lone prop on a lone tile leaves a 4 m pit in the paving rather than a
+ *     planter. See `PLAZA_BEDS`, and `closeWalkwayHoles` for the pass that
+ *     enforces it.
  *  3. **The loop.** North of the plaza the network is a ring, never a tree:
  *     a spine up the middle, a cross avenue, two spurs and a north avenue,
  *     closed by a south link. A guest can always walk on rather than turn
@@ -76,11 +80,14 @@
  * bumpy is simply skipped, and the park is designed to still read with those
  * gaps in it.
  */
+import { getDef } from '@/build/Catalog';
 import { placeEntity, placePath } from '@/build/BuildController';
 import { state } from '@/core/store';
+import { Rng } from '@/core/rng';
 import { hireStaff } from '@/sim/Staff';
-import { tileKey } from '@/core/types';
+import { GRID_W, inBounds, tileKey } from '@/core/types';
 import type { StaffRole, TileCoord } from '@/core/types';
+import { PATH_STYLE_IDS } from '@/world/Paths';
 
 // ---------------------------------------------------------------------------
 // Vocabulary
@@ -153,12 +160,237 @@ function putAll(id: string, cells: ReadonlyArray<readonly [number, number]>): vo
   for (const [x, z] of cells) put(id, x, z);
 }
 
+/**
+ * One rectangle of walkway this file painted, inclusive, in tile coordinates.
+ *
+ * `deck()` records every rectangle it lays, so the two passes that reason about
+ * the *shape* of the finished network — `closeWalkwayHoles` and `auditDecks` —
+ * work from the authored regions themselves rather than from a hand-maintained
+ * second copy of the coordinates that drifts the moment one rectangle moves.
+ */
+interface DeckRegion {
+  x0: number;
+  z0: number;
+  x1: number;
+  z1: number;
+  /**
+   * True for plazas and other *open areas*: places whose whole job is to be a
+   * continuous paved surface. The audit is strict about these, because an
+   * unpathed tile in the middle of one is not a gap in a corridor, it is a pit
+   * cut through the paving with the deck's own kerb running round it.
+   */
+  open: boolean;
+}
+
+const deckRegions: DeckRegion[] = [];
+
 /** Lay a solid rectangle of walkway. Tiles already claimed are left alone. */
-function deck(defId: string, x0: number, z0: number, x1: number, z1: number): void {
+function deck(
+  defId: string,
+  x0: number,
+  z0: number,
+  x1: number,
+  z1: number,
+  open = false,
+): void {
   unlock(defId);
   for (let z = z0; z <= z1; z++) {
     for (let x = x0; x <= x1; x++) placePath(defId, x, z, { free: true });
   }
+  deckRegions.push({ x0, z0, x1, z1, open });
+}
+
+// ---------------------------------------------------------------------------
+// Morphological close — the pass that guarantees paving is *paving*
+// ---------------------------------------------------------------------------
+
+/** N, E, S, W — the same order `pathMask` bits are packed in. */
+const NB_DX = [0, 1, 0, -1];
+const NB_DZ = [-1, 0, 1, 0];
+
+/** Hard cap on close passes. Six is far more than any authored notch needs. */
+const CLOSE_PASSES = 6;
+
+/**
+ * Close the walkway network over every rectangle `deck()` painted.
+ *
+ * The rule is the classic binary morphological close, run to a fixpoint: any
+ * *empty* tile with three or more walkway tiles in its four-neighbourhood is
+ * itself paved, in the style the majority of those neighbours use. Three of
+ * four is the threshold that matters — it swallows single-tile pinholes and
+ * one-tile-wide notches, which is every shape that reads as damage, and leaves
+ * anything two tiles across in both axes alone, which is every shape a level
+ * designer authored on purpose (see `PLAZA_BEDS`).
+ *
+ * It runs *before* the attractions and their queues go in, for two reasons.
+ * A queue switchback is deliberately one tile wide with one-tile returns, and a
+ * close run over that would weld the serpentine into a slab; and a ride
+ * footprint dropped into a bay leaves concave corners that are not holes in a
+ * plaza, they are the edge of a building.
+ *
+ * Returns the tile keys it reclaimed, for `decorateClosures` to dress.
+ */
+function closeWalkwayHoles(): number[] {
+  const reclaimed: number[] = [];
+  const votes = new Map<number, number>();
+  const seen = new Set<number>();
+
+  for (let pass = 0; pass < CLOSE_PASSES; pass += 1) {
+    const batch: Array<{ x: number; z: number; defId: string }> = [];
+    seen.clear();
+
+    for (const region of deckRegions) {
+      // One tile of slack round each rectangle: a notch between two abutting
+      // rectangles sits on the shared edge, not inside either of them.
+      for (let z = region.z0 - 1; z <= region.z1 + 1; z += 1) {
+        for (let x = region.x0 - 1; x <= region.x1 + 1; x += 1) {
+          if (!inBounds(x, z)) continue;
+          const t = tileKey(x, z);
+          if (seen.has(t)) continue;
+          seen.add(t);
+          if (state.occupancy[t].kind !== 'empty') continue;
+
+          votes.clear();
+          let neighbours = 0;
+          for (let d = 0; d < 4; d += 1) {
+            const nx = x + NB_DX[d];
+            const nz = z + NB_DZ[d];
+            if (!inBounds(nx, nz)) continue;
+            const o = state.occupancy[tileKey(nx, nz)];
+            if (o.kind !== 'path') continue;
+            neighbours += 1;
+            votes.set(o.pathId, (votes.get(o.pathId) ?? 0) + 1);
+          }
+          if (neighbours < 3) continue;
+
+          // Majority style, ties broken by the lower style index so the result
+          // is the same on every machine and in every save.
+          let bestId = -1;
+          let bestCount = 0;
+          for (const [id, count] of votes) {
+            if (count > bestCount || (count === bestCount && id < bestId)) {
+              bestCount = count;
+              bestId = id;
+            }
+          }
+          const defId = PATH_STYLE_IDS[bestId];
+          if (defId) batch.push({ x, z, defId });
+        }
+      }
+    }
+
+    if (batch.length === 0) break;
+    for (const b of batch) {
+      if (placePath(b.defId, b.x, b.z, { free: true })) reclaimed.push(tileKey(b.x, b.z));
+    }
+  }
+  return reclaimed;
+}
+
+/** What the closure pass is allowed to stand on ground it reclaimed. */
+const CLOSURE_DECOR: readonly string[] = [
+  'sce-bench',
+  'sce-bin',
+  'sce-planter',
+  'sce-lamp',
+  'sce-crystal',
+];
+/** Fraction of reclaimed tiles that get one, so paving does not read as slab. */
+const CLOSURE_DECOR_RATE = 0.4;
+/** Chebyshev gap between two closure props — the rhythm `verges` already uses. */
+const CLOSURE_DECOR_SPACING = 2;
+
+/**
+ * Nearest still-empty tile to (x, z), searched as expanding Chebyshev rings and
+ * respecting the spacing already claimed by this pass.
+ *
+ * A reclaimed tile is *walkway* by the time we get here, and this engine will
+ * not stand scenery on walkway (`BuildController.evaluatePlacement` rejects it
+ * outright, and it is right to: a prop on a deck tile severs the route through
+ * it). So the decoration lands on the nearest ground beside the tile it came
+ * from, which is the verge — exactly where the rest of this file's dressing
+ * stands, and where it costs the walkway nothing.
+ */
+function freeSpotNear(
+  x: number,
+  z: number,
+  used: ReadonlyArray<readonly [number, number]>,
+): readonly [number, number] | null {
+  for (let r = 0; r <= 3; r += 1) {
+    for (let dz = -r; dz <= r; dz += 1) {
+      for (let dx = -r; dx <= r; dx += 1) {
+        if (Math.max(Math.abs(dx), Math.abs(dz)) !== r) continue;
+        const nx = x + dx;
+        const nz = z + dz;
+        if (!inBounds(nx, nz)) continue;
+        if (state.occupancy[tileKey(nx, nz)].kind !== 'empty') continue;
+        let clash = false;
+        for (const u of used) {
+          if (Math.max(Math.abs(u[0] - nx), Math.abs(u[1] - nz)) < CLOSURE_DECOR_SPACING) {
+            clash = true;
+            break;
+          }
+        }
+        if (clash) continue;
+        return [nx, nz] as const;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Dress the ground the close pass reclaimed.
+ *
+ * Filling holes turns a checkerboard into a slab, and a slab is the other half
+ * of the same complaint, so two reclaimed tiles in five put a bench, a bin, a
+ * planter, a lamp or a crystal cluster beside themselves. The stream is seeded,
+ * so the opening park is identical on every launch; per-instance yaw and a
+ * 0.78–1.24 scale spread come free from the prop shader's variant key, on top
+ * of the quarter-turn chosen here.
+ */
+function decorateClosures(reclaimed: readonly number[]): number {
+  if (reclaimed.length === 0) return 0;
+  const rand = new Rng(0x5eed_c105);
+  const used: Array<readonly [number, number]> = [];
+  let placed = 0;
+  for (const t of reclaimed) {
+    if (!rand.bool(CLOSURE_DECOR_RATE)) continue;
+    const spot = freeSpotNear(t % GRID_W, (t / GRID_W) | 0, used);
+    if (!spot) continue;
+    if (put(rand.pick(CLOSURE_DECOR), spot[0], spot[1], rand.int(0, 3)) < 0) continue;
+    used.push(spot);
+    placed += 1;
+  }
+  return placed;
+}
+
+/**
+ * Count what is left standing inside the painted rectangles.
+ *
+ * `holes` is the number that has to be zero: an *empty* tile inside a deck is a
+ * pit. `beds` is the number of tiles deliberately held back for planting, which
+ * is allowed and wanted — see `PLAZA_BEDS`.
+ */
+function auditDecks(): { holes: number; openHoles: number; beds: number } {
+  let holes = 0;
+  let openHoles = 0;
+  let beds = 0;
+  for (const region of deckRegions) {
+    for (let z = region.z0; z <= region.z1; z += 1) {
+      for (let x = region.x0; x <= region.x1; x += 1) {
+        const kind = state.occupancy[tileKey(x, z)].kind;
+        if (kind === 'path') continue;
+        if (kind !== 'empty') {
+          beds += 1;
+          continue;
+        }
+        holes += 1;
+        if (region.open) openHoles += 1;
+      }
+    }
+  }
+  return { holes, openHoles, beds };
 }
 
 /**
@@ -203,35 +435,130 @@ function verges(
 // ---------------------------------------------------------------------------
 
 /**
+ * One planted bed held back from the plaza deck.
+ *
  * Everything that stands *inside* Founders Plaza goes down before the deck
  * does, because `placePath` refuses an occupied tile: laying the square
- * afterwards makes the glowstone flow around the fountain, the crystal and the
- * glass trees automatically, with no hand-authored hole list to keep in step.
+ * afterwards makes the glowstone flow around the planting automatically, with
+ * no hand-authored hole list to keep in step. What that ordering does *not* do
+ * by itself is stop a single 1x1 prop from punching a single 1x1 hole, and a
+ * 4 m square of shadowed regolith 30 cm below the deck, ringed by the deck's
+ * own bright kerb, does not read as "a bench stands here". It reads as a pit,
+ * and thirty of them read as a checkerboard — which is what the review panel
+ * saw and called an untextured stand-in.
  *
- * The density here is the whole point. A square this size with a fountain in
- * the middle and nothing else photographs as a car park — the first version of
- * this layout did exactly that — so the deck carries four glass trees, two
- * crystal clusters, a ring of planters, eight benches, bins and a dozen lamps,
- * arranged in concentric rings around the fountain so the eye is walked into
- * the centre instead of across an empty plane.
+ * So the plaza's planting is authored as *beds* rather than as loose props, and
+ * there are as few of them as the composition can stand:
+ *
+ *  * A bed is an explicit rectangle, **never narrower than two tiles in either
+ *    axis**. Two is the number that matters. Every tile of a 1-wide bed has
+ *    three pathed neighbours, which is exactly the shape `closeWalkwayHoles`
+ *    paves over; every tile of a 2-wide bed has at most two, so a bed survives
+ *    the close pass by construction rather than by exemption.
+ *  * A bed is filled edge to edge with geometry, and there is exactly **one**
+ *    fully enclosed one: the fountain, five by three, basin in the middle, a
+ *    lamp on each corner and a bench on each long side. One sunken feature at
+ *    the centre of a square reads as a feature. Six of them read as a pattern,
+ *    which is the checkerboard again with a bigger tile — the first cut of this
+ *    fix put a bed under each of the four glass trees and photographed exactly
+ *    that way.
+ *  * The two crystal beds are cut into the waist's own west and east edge
+ *    columns, so they open onto the regolith outside instead of being enclosed:
+ *    the deck notches round an outcrop the park was built over, which is the
+ *    story the art bible tells about this moon, and an open notch has no
+ *    interior to read as a hole.
+ *
+ * Everything else that used to stand loose on the deck — the four glass trees,
+ * the ring of lamps, the eight benches, the bins and the planters — now stands
+ * on ground, on the plaza's verges and chamfered corners, in `dressPlazaEdges`.
+ * A 2x2 glass tree on open regolith beside the square frames it; the same tree
+ * in a 2x2 hole cut through the square perforates it.
  */
-function dressPlaza(): void {
-  put('sce-fountain', 46, 63);
+interface PlazaBed {
+  x0: number;
+  z0: number;
+  x1: number;
+  z1: number;
+  /** `[defId, x, z]` — north-west corner of each prop's footprint. */
+  props: ReadonlyArray<readonly [string, number, number]>;
+}
 
-  // Inner ring: seating and planters facing the water.
-  putAll('sce-planter', [[45, 61], [49, 61], [45, 67], [49, 67]]);
-  putAll('sce-bench', [[44, 62], [50, 62], [44, 66], [50, 66], [45, 60], [49, 60], [45, 68], [49, 68]]);
-  putAll('sce-bin', [[44, 64], [50, 64], [44, 60], [50, 68]]);
+/**
+ * Founders Plaza, composed on the axis. The waist is x 39-57 by z 60-67, so the
+ * mirror line is x = 48 and every bed below is placed symmetrically about it.
+ *
+ * 23 tiles of the waist's 152 are bed — 15 in the fountain, 8 in the two edge
+ * notches — and every one of them carries geometry. The old layout held back 59
+ * and left most of them as bare 4 m squares of shadowed regolith.
+ */
+const PLAZA_BEDS: readonly PlazaBed[] = [
+  // The centrepiece: coolant fountain, four lamps on the corners, a bench on
+  // each side facing the water. Five by three, every tile occupied.
+  {
+    x0: 46, z0: 62, x1: 50, z1: 64,
+    props: [
+      ['sce-fountain', 47, 62],
+      ['sce-lamp', 46, 62], ['sce-lamp', 50, 62],
+      ['sce-lamp', 46, 64], ['sce-lamp', 50, 64],
+      ['sce-bench', 46, 63], ['sce-bench', 50, 63],
+    ],
+  },
+  // Native crystal on the waist's edge columns — open to the ground outside.
+  { x0: 39, z0: 63, x1: 40, z1: 64, props: [['sce-crystal', 39, 63]] },
+  { x0: 56, z0: 63, x1: 57, z1: 64, props: [['sce-crystal', 56, 63]] },
+];
 
-  // Middle ring: the trees the square is named for, one at each diagonal.
-  putAll('sce-glasstree', [[42, 61], [53, 61], [42, 66], [53, 66]]);
+/**
+ * Plant the beds, then check the two invariants that keep them beds.
+ *
+ * Both checks are loud rather than silent: a bed that has gone one tile narrow,
+ * or a prop that has drifted off the rectangle it was supposed to fill, is a
+ * hole in the paving the moment the deck goes down over it, and finding that in
+ * a screenshot six months later costs more than a console line now.
+ */
+function layPlazaBeds(): void {
+  for (const bed of PLAZA_BEDS) {
+    if (bed.x1 - bed.x0 < 1 || bed.z1 - bed.z0 < 1) {
+      console.warn(`[seed] plaza bed ${bed.x0},${bed.z0} is one tile wide — it will pave over`);
+      continue;
+    }
+    for (const [id, x, z] of bed.props) {
+      const def = getDef(id);
+      const w = def?.footprint.w ?? 1;
+      const h = def?.footprint.h ?? 1;
+      if (x < bed.x0 || z < bed.z0 || x + w - 1 > bed.x1 || z + h - 1 > bed.z1) {
+        console.warn(`[seed] ${id} at ${x},${z} hangs outside its plaza bed — skipped`);
+        continue;
+      }
+      put(id, x, z);
+    }
+  }
+}
 
-  // Outer ring: crystal against the waist edges, lamps all the way round.
-  putAll('sce-crystal', [[39, 62], [56, 62], [39, 65], [56, 65]]);
-  putAll('sce-lamp', [
-    [41, 60], [54, 60], [41, 64], [54, 64], [41, 67], [54, 67],
-    [43, 58], [53, 58], [43, 70], [53, 70], [46, 59], [48, 69],
-  ]);
+/**
+ * The plaza's furniture, standing on the ground round the square rather than in
+ * holes cut through it.
+ *
+ * The chamfered corners are the room this makes use of: each is a three-by-three
+ * block of open regolith with a service building on two-thirds of it, which is
+ * ideal for the seating and lighting the deck can no longer carry. The waist
+ * flanks and the promenade verges are dressed by `verges` in `dressPark`.
+ */
+function dressPlazaEdges(): void {
+  // The four glass trees the square is named for, standing on the regolith just
+  // off each corner of it. Seven metres of lit crystal with a twelve-metre glow
+  // pool at its foot is a landmark from anywhere on the deck, and out here it
+  // costs the paving nothing.
+  putAll('sce-glasstree', [[35, 57], [58, 57], [35, 68], [58, 68]]);
+
+  putAll('sce-lamp', [[41, 57], [57, 57], [41, 68], [57, 70]]);
+  putAll('sce-bench', [[41, 59], [57, 58], [41, 69], [56, 70]]);
+  putAll('sce-planter', [[40, 57], [56, 57], [39, 70], [55, 70]]);
+  putAll('sce-bin', [[57, 59], [40, 70]]);
+  // Seating on the long flanks, on the mirror line, where the crowd walking the
+  // waist actually stops.
+  putAll('sce-bench', [[58, 63]]);
+  putAll('sce-bin', [[38, 63]]);
 }
 
 // ---------------------------------------------------------------------------
@@ -243,16 +570,16 @@ function layNetwork(): void {
   // the approach is a lit ribbon after dark.
   deck(GLOW, AXIS_W, 78, AXIS_E, 95);
   // Two-stage widening as the corridor opens out into the basin.
-  deck(GLOW, 45, 74, 51, 77);
-  deck(GLOW, 42, 71, 54, 73);
+  deck(GLOW, 45, 74, 51, 77, true);
+  deck(GLOW, 42, 71, 54, 73, true);
 
   // Founders Plaza. Not a rectangle: a wide waist with both ends drawn in,
   // which reads as a *shaped* square rather than a slab of decking, and hands
   // the four chamfered corners back to the layout — two of them take the
   // gateway arches, all four take a service building and a tree.
-  deck(GLOW, 39, 60, 57, 67);   // the waist
-  deck(GLOW, 42, 57, 54, 59);   // north end, drawn in
-  deck(GLOW, 42, 68, 54, 70);   // south end, drawn in
+  deck(GLOW, 39, 60, 57, 67, true);   // the waist
+  deck(GLOW, 42, 57, 54, 59, true);   // north end, drawn in
+  deck(GLOW, 42, 68, 54, 70, true);   // south end, drawn in
 
   // The spine, running from the plaza to the foot of the headline coaster.
   deck(GLOW, AXIS_W, 34, AXIS_E, 57);
@@ -537,7 +864,7 @@ function dressPark(): void {
   verges('z', 37, 54, 57, 60, 4, 2);             // east spur
   verges('x', 37, 58, 54, 57, 4, 2);             // south link
   verges('z', 60, 67, 38, 58, 2, 1);             // plaza waist flanks
-  verges('x', 42, 54, 56, 71, 3, 1);             // plaza ends
+  dressPlazaEdges();                             // plaza ends + chamfered corners
 
   // Banner poles down the promenade — the tallest thing at guest height, and
   // the only one that moves. The pennant is a per-placement animated overlay
@@ -610,9 +937,16 @@ export function seedLunaPrime(): void {
   placedCount = 0;
   skippedCount = 0;
   queueCount = 0;
+  deckRegions.length = 0;
 
-  dressPlaza();
+  // Planting first, decking second: the deck flows round whatever is standing.
+  layPlazaBeds();
   layNetwork();
+
+  // Then close the paving, before a single attraction or queue exists — see
+  // `closeWalkwayHoles` for why the order is not negotiable.
+  const reclaimed = closeWalkwayHoles();
+  const reDressed = decorateClosures(reclaimed);
 
   const rideIds = new Map<string, number>();
   for (const p of ATTRACTIONS) {
@@ -627,8 +961,19 @@ export function seedLunaPrime(): void {
 
   for (const role of STARTING_CREW) hireStaff(role);
 
+  const audit = auditDecks();
   console.info(
     `[seed] Luna Prime opened: ${placedCount} structures ` +
       `(${skippedCount} skipped), ${queueCount} queue tiles, ${s.staff.size} crew`,
   );
+  console.info(
+    `[seed] paving: ${reclaimed.length} tiles closed (${reDressed} re-dressed), ` +
+      `${audit.beds} planted bed tiles, ${audit.holes} holes`,
+  );
+  if (audit.holes > 0) {
+    console.warn(
+      `[seed] ${audit.holes} unpathed empty tiles left inside a deck ` +
+        `(${audit.openHoles} of them in an open area) — those photograph as pits`,
+    );
+  }
 }

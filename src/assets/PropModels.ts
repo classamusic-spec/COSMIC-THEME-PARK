@@ -200,6 +200,15 @@ function planeGeo(w: number, h: number, wSeg = 1, hSeg = 1): THREE.BufferGeometr
   return new THREE.PlaneGeometry(w, h, wSeg, hSeg);
 }
 
+/**
+ * Disc facing +Z. Its UVs span the bounding square 0..1, so `rectUV` drops an
+ * atlas rectangle straight onto it — which is how a square icon rectangle ends
+ * up inside a round neon ring with no square silhouette against the sky.
+ */
+function circleGeo(r: number, seg = 24): THREE.BufferGeometry {
+  return new THREE.CircleGeometry(r, seg);
+}
+
 function tubeGeo(points: THREE.Vector3[], radius: number, tubular = 12, radial = 5, density = PAINT_D): THREE.BufferGeometry {
   const curve = new THREE.CatmullRomCurve3(points);
   const g = new THREE.TubeGeometry(curve, tubular, radius, radial, false);
@@ -618,34 +627,54 @@ function matCrystalGlow(): THREE.MeshBasicMaterial {
 // ---------------------------------------------------------------------------
 // Sign atlas
 //
-// One 512² canvas per shop carries the hand-painted fascia, the chalk menu
-// board, a warm interior-light gradient and a row of solid swatches for bulbs
-// and neon. Because it feeds `map` *and* `emissiveMap`, the whole lit half of
-// a stall — sign lettering, bulb string, neon tube, window glow — collapses
-// into one mesh with one material.
+// One 512x1024 canvas per shop. The **upper half** carries everything that
+// glows — the hand-painted fascia, the chalk menu board, a warm interior-light
+// gradient and a row of solid swatches for bulbs and neon. Because it feeds
+// `map` *and* `emissiveMap`, the whole lit half of a stall — sign lettering,
+// bulb string, neon tube, window glow — collapses into one mesh with one
+// material.
+//
+// The **lower half** carries the rear and side elevations: painted bodywork
+// with plate seams, rivets, a stripe band and the shop's own wordmark. That is
+// albedo, not light, so `atlasMaterial` patches the emissive term to zero
+// below v = 0.5. Same texture, same material, same draw call — but a shop is
+// now identifiable from behind instead of being four blank panels.
 // ---------------------------------------------------------------------------
 
 interface UVRect { u0: number; v0: number; u1: number; v1: number; }
 
-const ATLAS_N = 512;
+const ATLAS_W = 512;
+const ATLAS_H = 1024;
+/** Atlas rows below this `v` are bodywork and are excluded from emissive. */
+const ATLAS_LIT_V = 0.5;
 
 function uvRect(x: number, y: number, w: number, h: number): UVRect {
   return {
-    u0: x / ATLAS_N,
-    v0: 1 - (y + h) / ATLAS_N,
-    u1: (x + w) / ATLAS_N,
-    v1: 1 - y / ATLAS_N,
+    u0: x / ATLAS_W,
+    v0: 1 - (y + h) / ATLAS_H,
+    u1: (x + w) / ATLAS_W,
+    v1: 1 - y / ATLAS_H,
   };
 }
 
 /** Centre point of a swatch, for `flatUV`. */
 function uvPoint(x: number, y: number): [number, number] {
-  return [x / ATLAS_N, 1 - y / ATLAS_N];
+  return [x / ATLAS_W, 1 - y / ATLAS_H];
 }
 
 const R_SIGN = uvRect(6, 6, 500, 164);
 const R_MENU = uvRect(8, 190, 232, 196);
 const R_WINDOW = uvRect(256, 190, 248, 196);
+/**
+ * The roundel inside the fascia sign — the shop's vector product mark on its
+ * dark disc. Re-used as an emissive badge on rear elevations and to fill the
+ * neon halo rings, which shipped empty.
+ */
+const R_ICON = uvRect(30, 36, 104, 104);
+/** Rear elevation treatment (bodywork, not emissive). */
+const R_REAR = uvRect(0, 512, 512, 256);
+/** Side elevation treatment (bodywork, not emissive). */
+const R_SIDE = uvRect(0, 768, 512, 256);
 const SW_BULB = uvPoint(32, 424);
 const SW_NEON = uvPoint(96, 424);
 const SW_LANTERN = uvPoint(160, 424);
@@ -690,15 +719,172 @@ function wrapName(name: string): string[] {
 
 type IconFn = (c: CanvasRenderingContext2D, cx: number, cy: number, s: number, ink: string, accent: string) => void;
 
+/**
+ * A rear or side elevation, painted into the lower half of the shop atlas.
+ *
+ * Everything on it is the shop's own authored palette: the body colour with a
+ * sun-to-ground gradient and a grime rise, plate seams with a lit top edge and
+ * a dark joint, the director-specified 3x3 rivet grid, a canopyA/canopyB
+ * stripe band at fascia height, and the wordmark at 40 % of fascia scale in
+ * `signInk` on a `signBg` plaque. That last one is the whole point: it is what
+ * lets a viewer name the shop from the back.
+ */
+function drawBodyPanel(
+  c: CanvasRenderingContext2D, spec: StallSpec, rng: Rng,
+  x: number, y: number, w: number, h: number, side: boolean,
+): void {
+  const body = spec.body;
+
+  // --- base coat ----------------------------------------------------------
+  const g = c.createLinearGradient(0, y, 0, y + h);
+  g.addColorStop(0, css(mix(body, 0xffffff, 0.13)));
+  g.addColorStop(0.5, css(body));
+  g.addColorStop(1, css(mix(body, 0x1a1626, 0.46)));
+  c.fillStyle = g;
+  c.fillRect(x, y, w, h);
+
+  // --- plate seams: dark joint with a catching top edge --------------------
+  const cols = side ? 5 : 6;
+  const cw = w / cols;
+  for (let i = 0; i <= cols; i++) {
+    const px = Math.round(x + i * cw);
+    c.fillStyle = 'rgba(12,10,20,0.55)';
+    c.fillRect(px - 2, y, 4, h);
+    c.fillStyle = 'rgba(255,246,226,0.13)';
+    c.fillRect(px + 2, y, 1.5, h);
+  }
+  const railY = Math.round(y + h * 0.62);
+  c.fillStyle = 'rgba(12,10,20,0.5)';
+  c.fillRect(x, railY - 2, w, 4);
+  c.fillStyle = 'rgba(255,246,226,0.15)';
+  c.fillRect(x, railY + 2, w, 2);
+  // Per-plate tone so no two panels read as the same flat colour.
+  c.save();
+  c.globalCompositeOperation = 'overlay';
+  for (let i = 0; i < cols; i++) {
+    for (let r = 0; r < 2; r++) {
+      const t = rng.range(-0.09, 0.09);
+      c.fillStyle = t > 0 ? `rgba(255,250,235,${t.toFixed(3)})` : `rgba(18,14,28,${(-t).toFixed(3)})`;
+      c.fillRect(x + i * cw + 3, r === 0 ? y : railY + 3, cw - 6, r === 0 ? railY - y - 3 : y + h - railY - 6);
+    }
+  }
+  c.restore();
+
+  // --- stripe band at fascia height ---------------------------------------
+  const bandH = Math.round(h * 0.15);
+  const bandY = Math.round(y + h * 0.055);
+  const stripes = side ? 14 : 18;
+  for (let i = 0; i < stripes; i++) {
+    c.fillStyle = css(i % 2 === 0 ? spec.canopyA : spec.canopyB);
+    c.fillRect(x + (i * w) / stripes, bandY, w / stripes + 1, bandH);
+  }
+  c.fillStyle = css(mix(spec.trim, 0x000000, 0.25));
+  c.fillRect(x, bandY - 6, w, 6);
+  c.fillRect(x, bandY + bandH, w, 7);
+  c.fillStyle = 'rgba(255,250,235,0.18)';
+  c.fillRect(x, bandY + bandH + 7, w, 2);
+
+  // --- wordmark plaque ----------------------------------------------------
+  const lines = wrapName(spec.name.toUpperCase());
+  const pw = Math.round(w * (side ? 0.58 : 0.5));
+  const ph = Math.round(h * 0.3);
+  const px0 = Math.round(x + (w - pw) / 2);
+  const py0 = Math.round(y + h * 0.34);
+  c.fillStyle = css(spec.signBg);
+  roundRect(c, px0, py0, pw, ph, 10);
+  c.fill();
+  c.strokeStyle = css(spec.accent);
+  c.lineWidth = 4;
+  roundRect(c, px0 + 5, py0 + 5, pw - 10, ph - 10, 7);
+  c.stroke();
+  c.textAlign = 'center';
+  c.textBaseline = 'middle';
+  const fpx = Math.min(...lines.map((l) => fitFont(c, l, pw - 26, lines.length > 1 ? 24 : 30)));
+  c.font = `900 ${fpx}px ${FONT_STACK}`;
+  c.fillStyle = css(spec.signInk);
+  lines.forEach((line, i) => {
+    c.fillText(line, px0 + pw / 2, py0 + ph / 2 + (i - (lines.length - 1) / 2) * fpx * 1.12);
+  });
+  // Small mark to the left of the plaque so the elevation carries the icon too.
+  spec.icon(c, px0 - Math.round(pw * 0.24), py0 + ph / 2, Math.round(h * 0.085),
+    css(mix(spec.signInk, body, 0.45)), css(mix(spec.accent, body, 0.4)));
+
+  // --- 3x3 rivet grid -----------------------------------------------------
+  for (let ry = 0; ry < 3; ry++) {
+    for (let rx = 0; rx < 3; rx++) {
+      const bx = x + w * (0.5 + (rx - 1) * 0.41);
+      const by = y + h * (0.5 + (ry - 1) * 0.4);
+      c.fillStyle = 'rgba(14,11,22,0.55)';
+      c.beginPath(); c.arc(bx + 1.5, by + 1.5, 6, 0, Math.PI * 2); c.fill();
+      c.fillStyle = css(mix(body, 0xffffff, 0.4));
+      c.beginPath(); c.arc(bx, by, 5.5, 0, Math.PI * 2); c.fill();
+      c.fillStyle = 'rgba(255,252,240,0.55)';
+      c.beginPath(); c.arc(bx - 1.6, by - 1.8, 2, 0, Math.PI * 2); c.fill();
+    }
+  }
+
+  // --- service furniture --------------------------------------------------
+  if (side) {
+    // Louvred intake, low on the flank.
+    const lx = Math.round(x + w * 0.06);
+    const ly = Math.round(y + h * 0.68);
+    const lw = Math.round(w * 0.16);
+    const lh = Math.round(h * 0.22);
+    c.fillStyle = css(mix(spec.trim, 0x000000, 0.3));
+    c.fillRect(lx, ly, lw, lh);
+    for (let i = 0; i < 5; i++) {
+      c.fillStyle = `rgba(230,236,255,${(0.16 - i * 0.02).toFixed(3)})`;
+      c.fillRect(lx + 4, ly + 5 + (i * (lh - 8)) / 5, lw - 8, 3);
+    }
+  } else {
+    // Service door with a kick plate and a handle.
+    const dw = Math.round(w * 0.13);
+    const dh = Math.round(h * 0.42);
+    const dx = Math.round(x + w * 0.86 - dw / 2);
+    const dy = Math.round(y + h - dh);
+    c.fillStyle = css(mix(body, 0x0d0a16, 0.4));
+    c.fillRect(dx, dy, dw, dh);
+    c.strokeStyle = css(mix(spec.trim, 0xffffff, 0.15));
+    c.lineWidth = 3;
+    c.strokeRect(dx + 1.5, dy + 1.5, dw - 3, dh - 3);
+    c.fillStyle = css(mix(P.steel, body, 0.2));
+    c.fillRect(dx + 5, dy + dh - 16, dw - 10, 11);
+    c.fillStyle = css(P.steel);
+    c.fillRect(dx + dw - 12, dy + dh * 0.5, 7, 14);
+  }
+
+  // --- wear: grime rising from the ground, dust in the seams --------------
+  const gr = c.createLinearGradient(0, y + h, 0, y + h * 0.42);
+  gr.addColorStop(0, 'rgba(30,26,44,0.55)');
+  gr.addColorStop(1, 'rgba(30,26,44,0)');
+  c.fillStyle = gr;
+  c.fillRect(x, y, w, h);
+  c.save();
+  c.globalCompositeOperation = 'multiply';
+  for (let i = 0; i < 70; i++) {
+    const sw = rng.range(4, 40);
+    c.fillStyle = `rgba(34,28,50,${rng.range(0.06, 0.22).toFixed(3)})`;
+    c.fillRect(rng.range(x, x + w - sw), rng.range(y, y + h - 4), sw, rng.range(1, 4));
+  }
+  c.restore();
+  c.save();
+  c.globalCompositeOperation = 'screen';
+  for (let i = 0; i < 22; i++) {
+    c.fillStyle = `rgba(255,248,228,${rng.range(0.03, 0.10).toFixed(3)})`;
+    c.fillRect(rng.range(x, x + w - 30), rng.range(y + 2, y + 26), rng.range(10, 46), rng.range(0.8, 2.2));
+  }
+  c.restore();
+}
+
 function drawAtlas(spec: StallSpec): THREE.Texture {
   const canvas = document.createElement('canvas');
-  canvas.width = ATLAS_N;
-  canvas.height = ATLAS_N;
+  canvas.width = ATLAS_W;
+  canvas.height = ATLAS_H;
   const c = canvas.getContext('2d')!;
   const rng = new Rng(hashId(spec.id));
 
   c.fillStyle = '#05050a';
-  c.fillRect(0, 0, ATLAS_N, ATLAS_N);
+  c.fillRect(0, 0, ATLAS_W, ATLAS_H);
 
   // --- fascia sign --------------------------------------------------------
   const sx = 6, sy = 6, sw = 500, sh = 164;
@@ -853,9 +1039,13 @@ function drawAtlas(spec: StallSpec): THREE.Texture {
     c.fillStyle = css(col);
     c.fillRect(x, 400, 64, 48);
   }
-  // Everything below the swatch row stays black so stray UVs read as unlit.
+  // Gutter under the swatch row stays black so stray UVs read as unlit.
   c.fillStyle = '#000000';
-  c.fillRect(0, 452, ATLAS_N, ATLAS_N - 452);
+  c.fillRect(0, 452, ATLAS_W, 60);
+
+  // --- rear / side elevations (lower half — bodywork, never emissive) -----
+  drawBodyPanel(c, spec, rng, 0, 512, 512, 256, false);
+  drawBodyPanel(c, spec, rng, 0, 768, 512, 256, true);
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -892,13 +1082,24 @@ function atlasMaterial(spec: StallSpec): THREE.MeshStandardMaterial {
     map: tex,
     emissiveMap: tex,
     emissive: new THREE.Color(0xffffff),
-    emissiveIntensity: 2.1,
+    emissiveIntensity: 2.2,
     roughness: 0.38,
     metalness: 0.05,
     vertexColors: false,
   });
   m.envMapIntensity = 0.7;
   m.name = `prop.sign.${spec.id}`;
+  // The lower half of the atlas is painted bodywork sharing this texture for
+  // albedo only. Without this it would glow like a sign and every rear
+  // elevation in the park would read as a light box.
+  m.onBeforeCompile = (shader) => {
+    shader.fragmentShader = shader.fragmentShader.replace(
+      '#include <emissivemap_fragment>',
+      `#include <emissivemap_fragment>
+  if (vEmissiveMapUv.y < ${ATLAS_LIT_V.toFixed(3)}) totalEmissiveRadiance *= 0.035;`,
+    );
+  };
+  m.customProgramCacheKey = () => 'cosmic-prop-atlas';
   ownedMaterials.push(m);
   return m;
 }
@@ -1387,6 +1588,121 @@ function addVentPipe(part: Part, x: number, y: number, z: number, h: number, bod
   part.add(coneGeo(0.19, 0.16, 8), trim, xf(x, y + h + 0.24, z + 0.62, Math.PI / 2));
 }
 
+/**
+ * Lit product roundel: a dished backing plate, a neon ring and the shop's own
+ * vector mark from the fascia atlas. This is the badge that makes a rear or
+ * side elevation nameable, and it is the thing that fills the neon halo rings
+ * which previously enclosed nothing at all.
+ */
+function addIconRoundel(
+  paint: Part, lit: Part, glow: Part, spec: StallSpec,
+  x: number, y: number, z: number, ry: number, r: number, pool = true,
+): void {
+  const nx = Math.sin(ry);
+  const nz = Math.cos(ry);
+  const at = (d: number): THREE.Matrix4 => xf(x + nx * d, y, z + nz * d, 0, ry);
+  // `xf` composes XYZ, so the disc axis lands on (sin ry, 0, cos ry) with
+  // rx = PI/2 and rz = -ry.
+  paint.add(cylGeo(r * 1.16, r * 1.2, 0.1, 20), mix(spec.body, P.charcoal, 0.55),
+    xf(x + nx * 0.05, y, z + nz * 0.05, Math.PI / 2, 0, -ry));
+  paint.add(torusGeo(r * 1.13, 0.05, 4, 20), spec.trim, at(0.1));
+  lit.add(rectUV(circleGeo(r, 26), R_ICON), 0xffffff, at(0.115));
+  lit.add(flatUV(torusGeo(r * 1.05, 0.045, 5, 22, Math.PI * 2, 0), SW_NEON[0], SW_NEON[1]), spec.accent, at(0.12));
+  if (pool) glow.add(planeGeo(r * 4.6, r * 4.6), mix(spec.accent, 0x000000, 0.72), at(0.14));
+}
+
+/**
+ * Service greebles: a roof vent box, a stacked crate pair, a conduit run down
+ * one rear corner and a wall-mounted extractor. The arrangement is chosen by a
+ * hash of the shop id, so no two stalls carry the same kit, and everything
+ * merges into the painted body mesh — the draw-call count is unchanged.
+ */
+function addShopGreebles(paint: Part, lit: Part, spec: StallSpec, wallH: number, solidRoof: boolean): void {
+  const h = hashId(`${spec.id}#greeble`);
+  const hw = spec.w / 2;
+  const hd = spec.d / 2;
+  // A facility has a real roof deck over it, so its plant sits on the ground
+  // against the back wall instead of on the parapet.
+  const roofY = solidRoof ? 0.24 : 0.37 + wallH;
+  const body = spec.body;
+  const trim = spec.trim;
+  const steelBody = mix(P.steel, body, 0.35);
+  const slotX = (((h >>> 3) & 3) - 1.5) * spec.w * 0.16;
+  const conduitS = ((h >>> 7) & 1) ? 1 : -1;
+  const extractS = ((h >>> 11) & 1) ? 1 : -1;
+  const crateS = ((h >>> 15) & 1) ? 1 : -1;
+  const yaw = (((h >>> 19) & 7) / 7 - 0.5) * 0.5;
+
+  // --- roof vent box ------------------------------------------------------
+  {
+    const vx = solidRoof ? -crateS * spec.w * 0.18 : slotX;
+    const vz = solidRoof ? -hd - 0.28 : -hd + 1.15;
+    paint.add(boxGeo(1.15, 0.62, 0.8), steelBody, xf(vx, roofY + 0.36, vz));
+    paint.add(boxGeo(1.28, 0.09, 0.92), P.charcoal, xf(vx, roofY + 0.71, vz));
+    paint.add(boxGeo(1.22, 0.06, 0.86), mix(trim, P.deck, 0.2), xf(vx, roofY + 0.05, vz));
+    for (let i = 0; i < 4; i++) {
+      paint.add(boxGeo(0.98, 0.055, 0.05), P.darkSteel, xf(vx, roofY + 0.18 + i * 0.13, vz + 0.42, -0.35));
+    }
+    for (const sx of [-1, 1]) {
+      paint.add(cylGeo(0.045, 0.045, 0.6, 6), P.darkSteel, xf(vx + sx * 0.5, roofY + 0.4, vz - 0.44, 0, 0, sx * 0.25));
+    }
+    paint.add(cylGeo(0.055, 0.055, 0.34, 8), P.steel, xf(vx + 0.42, roofY + 0.86, vz));
+    lit.add(flatUV(sphereGeo(0.075, 6, 5, 0), SW_LANTERN[0], SW_LANTERN[1]), spec.lantern, xf(vx + 0.42, roofY + 1.04, vz));
+  }
+
+  // --- stacked crate pair against the rear wall ---------------------------
+  {
+    const cx = crateS * (hw - 1.55);
+    addCrate(paint, cx, 0.0, -hd - 0.03, 0.74, yaw, mix(body, P.charcoal, 0.38), P.charcoal);
+    addCrate(paint, cx - crateS * 0.16, 0.58, -hd + 0.02, 0.62, yaw - 0.42, mix(body, P.deck, 0.28), P.charcoal);
+    // A folded hand truck leaning on the stack.
+    paint.add(boxGeo(0.08, 1.25, 0.08), P.darkSteel, xf(cx + crateS * 0.62, 0.62, -hd + 0.12, 0.22));
+    paint.add(boxGeo(0.08, 1.25, 0.08), P.darkSteel, xf(cx + crateS * 0.82, 0.62, -hd + 0.12, 0.22));
+    paint.add(boxGeo(0.34, 0.06, 0.3), spec.accent, xf(cx + crateS * 0.72, 0.1, -hd + 0.34));
+    for (const sx of [-1, 1]) {
+      paint.add(cylGeo(0.13, 0.13, 0.05, 8), P.charcoal, xf(cx + crateS * 0.72 + sx * 0.16, 0.14, -hd + 0.06, 0, 0, Math.PI / 2));
+    }
+  }
+
+  // --- conduit run down one rear corner -----------------------------------
+  {
+    const px = conduitS * (hw - 0.5);
+    const pz = -hd + 0.14;
+    const top = roofY - 0.1;
+    paint.add(cylGeo(0.065, 0.065, top - 0.55, 8), P.darkSteel, xf(px, 0.55 + (top - 0.55) / 2, pz));
+    paint.add(cylGeo(0.048, 0.048, top - 0.9, 6), P.steel, xf(px - conduitS * 0.16, 0.7 + (top - 0.9) / 2, pz));
+    for (let i = 0; i < 4; i++) {
+      const cy = 0.8 + i * (top - 1.1) / 3;
+      paint.add(boxGeo(0.34, 0.07, 0.11), P.charcoal, xf(px - conduitS * 0.08, cy, pz));
+    }
+    // Junction box + the horizontal run back along the rear wall.
+    paint.add(boxGeo(0.42, 0.5, 0.24), mix(trim, P.deck, 0.25), xf(px, 2.4, pz - 0.02));
+    paint.add(boxGeo(0.46, 0.06, 0.28), P.charcoal, xf(px, 2.67, pz - 0.02));
+    lit.add(flatUV(boxGeo(0.16, 0.05, 0.05, 0), SW_COOL[0], SW_COOL[1]), P.cyan, xf(px, 2.22, pz - 0.15));
+    paint.add(cylGeo(0.055, 0.055, spec.w * 0.42, 6), P.darkSteel, xf(px - conduitS * spec.w * 0.21, 2.62, pz, 0, 0, Math.PI / 2));
+    paint.add(torusGeo(0.1, 0.055, 4, 8, Math.PI / 2), P.darkSteel, xf(px, 2.52, pz, 0, conduitS > 0 ? Math.PI : Math.PI / 2, 0));
+  }
+
+  // --- wall-mounted extractor ---------------------------------------------
+  {
+    const ex = extractS * (hw - 0.3);
+    const ey = 2.32;
+    const ez = -hd + 2.3;
+    const rot = extractS * Math.PI / 2;
+    paint.add(cylGeo(0.42, 0.42, 0.2, 14), steelBody, xf(ex + extractS * 0.1, ey, ez, 0, 0, rot));
+    paint.add(torusGeo(0.43, 0.055, 4, 14), P.darkSteel, xf(ex + extractS * 0.2, ey, ez, 0, rot));
+    for (let i = 0; i < 4; i++) {
+      paint.add(boxGeo(0.06, 0.62, 0.16), P.steel, xf(ex + extractS * 0.19, ey, ez, 0, rot, (i / 4) * Math.PI));
+    }
+    paint.add(cylGeo(0.09, 0.09, 0.16, 8), P.charcoal, xf(ex + extractS * 0.21, ey, ez, 0, 0, rot));
+    // Rain hood over the fan.
+    paint.add(boxGeo(0.24, 0.06, 1.05), P.charcoal, xf(ex + extractS * 0.16, ey + 0.5, ez, 0, 0, -extractS * 0.35));
+    paint.add(boxGeo(0.55, 0.16, 0.1), P.charcoal, xf(ex + extractS * 0.06, ey + 0.58, ez, 0, rot));
+    // Drip stain below it — the wear the bible asks for, in geometry.
+    paint.add(boxGeo(0.03, 1.6, 0.5), mix(body, P.charcoal, 0.5), xf(ex + extractS * 0.03, ey - 1.05, ez));
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Stall assembly
 // ---------------------------------------------------------------------------
@@ -1394,7 +1710,8 @@ function addVentPipe(part: Part, x: number, y: number, z: number, h: number, bod
 interface BuiltMesh {
   geometry: THREE.BufferGeometry;
   material: THREE.Material;
-  shadow: boolean;
+  cast: boolean;
+  receive: boolean;
 }
 
 function buildStall(spec: StallSpec): BuiltMesh[] {
@@ -1456,6 +1773,25 @@ function buildStall(spec: StallSpec): BuiltMesh[] {
       }
     }
     paint.add(boxGeo(W - 0.6, 0.34, 0.26), trim, xf(0, headY, hd - 0.95));
+
+    // --- rear + side skins ------------------------------------------------
+    // The authored elevation graphics land on the outward faces of the shell:
+    // body gradient, plate seams, rivets, stripe band and the wordmark. These
+    // are quads on the existing atlas mesh, so they cost no draw call and the
+    // structural boxes behind them keep casting the shadow.
+    lit.add(rectUV(planeGeo(W - 0.56, wallH - 0.12), R_REAR), 0xffffff,
+      xf(0, 0.37 + wallH / 2, -hd + 0.235, 0, Math.PI));
+    for (const sx of [-1, 1]) {
+      lit.add(rectUV(planeGeo(D - 1.34, wallH - 0.36), R_SIDE), 0xffffff,
+        xf(sx * (hw - 0.322), 0.37 + (wallH - 0.3) / 2, -0.15, 0, sx * Math.PI / 2));
+    }
+    // Product roundel on the back wall and on both flanks — the badge that
+    // names the shop from an elevation the fascia never reaches.
+    addIconRoundel(paint, lit, glow, spec, 0, 0.37 + wallH * 0.72, -hd + 0.245, Math.PI, 0.62);
+    for (const sx of [-1, 1]) {
+      addIconRoundel(paint, lit, glow, spec, sx * (hw - 0.33), 0.37 + (wallH - 0.3) * 0.66, -0.35,
+        sx * Math.PI / 2, 0.44, false);
+    }
   }
 
   // --- counter (trading stall) or solid frontage (facility) ---------------
@@ -1555,6 +1891,17 @@ function buildStall(spec: StallSpec): BuiltMesh[] {
   }
   paint.add(boxGeo(signW + 0.22, 1.5, 0.18), trim, xf(0, signY, signZ - 0.06));
   lit.add(rectUV(planeGeo(signW - 0.1, 1.24), R_SIGN), 0xffffff, xf(0, signY, signZ + 0.045));
+  // The board stands clear of the roofline on every stall, so its back is in
+  // shot from half the park. It is a double-sided blade sign, not a blank.
+  lit.add(rectUV(planeGeo(signW - 0.1, 1.24), R_SIGN), 0xffffff, xf(0, signY, signZ - 0.155, 0, Math.PI));
+  // Rear frame rails clear of the lettering, so the back of the board reads as
+  // a built structure rather than a painted slab.
+  for (const sy of [-1, 1]) {
+    paint.add(cylGeo(0.05, 0.05, signW + 0.1, 6), P.steel, xf(0, signY + sy * 0.69, signZ - 0.2, 0, 0, Math.PI / 2));
+  }
+  for (const sx of [-1, 1]) {
+    paint.add(boxGeo(0.08, 1.62, 0.08), P.steel, xf(sx * (signW / 2 - 0.02), signY, signZ - 0.2));
+  }
   for (const sx of [-1, 1]) {
     paint.add(boxGeo(0.1, 0.9, 0.1), P.steel, xf(sx * (signW / 2 - 0.15), signY - 1.05, signZ - 0.1, 0.4));
     paint.add(cylGeo(0.07, 0.07, 0.34, 6), P.steel, xf(sx * (signW / 2 + 0.16), signY, signZ + 0.02, 0, 0, Math.PI / 2));
@@ -1590,6 +1937,8 @@ function buildStall(spec: StallSpec): BuiltMesh[] {
       -hw + 0.15, solidRoof ? 3.55 : 3.42, hd + (solidRoof ? 0.2 : 0.72),
       hw - 0.15, solidRoof ? 3.55 : 3.42, hd + (solidRoof ? 0.2 : 0.72),
       0.30, 9, P.charcoal, P.warmWhite);
+
+    addShopGreebles(paint, lit, spec, wallH, solidRoof);
   }
 
   // --- style-specific silhouette -----------------------------------------
@@ -1597,13 +1946,17 @@ function buildStall(spec: StallSpec): BuiltMesh[] {
 
   const out: BuiltMesh[] = [];
   const gp = paint.build();
-  if (gp) out.push({ geometry: gp, material: matPaint(), shadow: true });
+  if (gp) out.push({ geometry: gp, material: matPaint(), cast: true, receive: true });
   const gf = fabric.build();
-  if (gf) out.push({ geometry: gf, material: matFabric(), shadow: true });
+  if (gf) out.push({ geometry: gf, material: matFabric(), cast: true, receive: true });
+  // The atlas mesh now carries the rear and side bodywork as well as the
+  // practicals, so it has to take shadow — a lit sign that ignores it is
+  // invisible, a rear wall that ignores it looks pasted on. It still never
+  // casts: a bulb sphere has no meaningful shadow.
   const gl = lit.build();
-  if (gl) out.push({ geometry: gl, material: getAtlasMaterial(spec), shadow: false });
+  if (gl) out.push({ geometry: gl, material: getAtlasMaterial(spec), cast: false, receive: true });
   const gg = glow.build();
-  if (gg) out.push({ geometry: gg, material: matGlow(), shadow: false });
+  if (gg) out.push({ geometry: gg, material: matGlow(), cast: false, receive: false });
   return out;
 }
 
@@ -1668,6 +2021,29 @@ function buildRoof(spec: StallSpec, paint: Part, fabric: Part, lit: Part, glow: 
       paint.add(vault, P.deck, xf(0, 3.3, -hd + 1.9, 0, 0, Math.PI / 2));
       paint.add(torusGeo(1.55, 0.07, 5, 14, Math.PI), P.steel, xf(-hw + 0.1, 3.3, -hd + 1.9, 0, Math.PI / 2));
       paint.add(torusGeo(1.55, 0.07, 5, 14, Math.PI), P.steel, xf(hw - 0.1, 3.3, -hd + 1.9, 0, Math.PI / 2));
+      // Ribs at 1.2 m pitch plus a ridge cap and two accent runs. Without these
+      // the vault is the largest unbroken white surface in the park and it
+      // reads as an untextured cylinder from the midway.
+      for (let i = -2; i <= 2; i++) {
+        paint.add(torusGeo(1.585, 0.055, 4, 14, Math.PI), P.deckShadow, xf(i * 1.2, 3.3, -hd + 1.9, 0, Math.PI / 2));
+        paint.add(torusGeo(1.545, 0.022, 4, 14, Math.PI), P.steel, xf(i * 1.2 + 0.075, 3.3, -hd + 1.9, 0, Math.PI / 2));
+      }
+      // Ridge cap along the crown.
+      paint.add(cylGeo(0.11, 0.11, W - 0.16, 8), P.steel, xf(0, 4.86, -hd + 1.9, 0, 0, Math.PI / 2));
+      paint.add(boxGeo(W - 0.16, 0.05, 0.3), P.deckShadow, xf(0, 4.79, -hd + 1.9));
+      for (const sx of [-1, 1]) {
+        paint.add(sphereGeo(0.13, 8, 6), P.steel, xf(sx * (W / 2 - 0.08), 4.86, -hd + 1.9));
+      }
+      // Longitudinal speed flashes laid on the shoulders of the vault. `phi` is
+      // measured from +Z, so PI/2 is the crown; the strip is rotated about X by
+      // PI/2 - phi to sit tangent to the shell.
+      for (const sa of [-1, 1]) {
+        for (const [off, th, col] of [[0.60, 0.24, spec.accent], [0.76, 0.07, P.custard], [0.86, 0.05, P.steel]] as const) {
+          const phi = Math.PI / 2 + sa * off;
+          paint.add(boxGeo(W - 0.24, 0.045, th), col,
+            xf(0, 3.3 + 1.572 * Math.sin(phi), -hd + 1.9 + 1.572 * Math.cos(phi), Math.PI / 2 - phi));
+        }
+      }
       // Chrome speed stripes down the flanks.
       for (const sx of [-1, 1]) {
         for (let i = 0; i < 3; i++) {
@@ -1681,9 +2057,20 @@ function buildRoof(spec: StallSpec, paint: Part, fabric: Part, lit: Part, glow: 
         lit.add(flatUV(boxGeo(0.06, 0.16, 1.0, 0), SW_NEON[0], SW_NEON[1]), spec.accent,
           xf(sx * (hw - 0.08), 3.95, -hd + 0.9, -0.45));
       }
-      // Neon halo ring behind the sign.
+      // Neon halo ring behind the sign. It faces the back of the park, where it
+      // was the hero object of the street shot with nothing inside it — the
+      // disc below is the shop's own mark, filling the ring from both sides.
       lit.add(flatUV(torusGeo(1.05, 0.055, 5, 20, Math.PI * 2, 0), SW_NEON[0], SW_NEON[1]), spec.accent,
         xf(0, 4.25, hd - 2.95));
+      paint.add(cylGeo(0.99, 0.99, 0.07, 22), mix(spec.trim, P.charcoal, 0.5), xf(0, 4.25, hd - 2.95, Math.PI / 2));
+      lit.add(rectUV(circleGeo(0.95, 28), R_ICON), 0xffffff, xf(0, 4.25, hd - 3.0, 0, Math.PI));
+      lit.add(rectUV(circleGeo(0.95, 28), R_ICON), 0xffffff, xf(0, 4.25, hd - 2.90));
+      lit.add(flatUV(torusGeo(1.05, 0.02, 4, 20, Math.PI * 2, 0), SW_HOT[0], SW_HOT[1]), 0xffffff,
+        xf(0, 4.25, hd - 2.95));
+      // Mounting yoke, so the ring is held up by something.
+      for (const sx of [-1, 1]) {
+        paint.add(boxGeo(0.09, 1.1, 0.09), P.steel, xf(sx * 1.02, 3.72, hd - 2.95, 0, 0, sx * 0.24));
+      }
       glow.add(planeGeo(3.4, 3.4), mix(spec.accent, 0x000000, 0.62), xf(0, 4.25, hd - 3.05));
       break;
     }
@@ -1940,6 +2327,15 @@ function buildRoof(spec: StallSpec, paint: Part, fabric: Part, lit: Part, glow: 
         const pz = Math.cos(a) * 2.36;
         lit.add(rectUV(planeGeo(1.5, 1.0), R_MENU), 0xffffff, xf(px, 2.15, pz, 0, a));
         paint.add(boxGeo(1.7, 1.16, 0.09), trim, xf(px * 0.98, 2.15, pz * 0.98, 0, a));
+      }
+      // The drum has no back to hide behind: the three rear faces carry the
+      // info mark and the wordmark strip so the kiosk reads from every angle.
+      for (let i = 0; i < 3; i++) {
+        const a = Math.PI + (i - 1) * (Math.PI / 3);
+        const px = Math.sin(a) * 2.34;
+        const pz = Math.cos(a) * 2.34;
+        addIconRoundel(paint, lit, glow, spec, px, 2.32, pz, a, 0.5, false);
+        lit.add(rectUV(planeGeo(1.9, 0.62), R_REAR), 0xffffff, xf(px * 1.006, 1.24, pz * 1.006, 0, a));
       }
       // Direction signpost.
       paint.add(cylGeo(0.1, 0.13, 4.4, 8), trim, xf(-hw + 1.0, 2.2, hd - 1.0));
@@ -2607,8 +3003,8 @@ export function buildShopModel(defId: string): THREE.Object3D {
   group.name = `shop:${defId}`;
   for (const b of built) {
     const mesh = new THREE.Mesh(b.geometry, b.material);
-    mesh.castShadow = b.shadow;
-    mesh.receiveShadow = b.shadow;
+    mesh.castShadow = b.cast;
+    mesh.receiveShadow = b.receive;
     mesh.matrixAutoUpdate = false;
     mesh.updateMatrix();
     group.add(mesh);

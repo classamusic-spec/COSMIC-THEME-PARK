@@ -201,6 +201,15 @@ const SUN_COLOUR: readonly ColourKey[] = [
   ck(0.23, 0xffb98a), // dawn — warm, but never red-dominant
   ck(0.30, 0xffd7b4),
   ck(0.38, 0xfff1dc), // day
+  // TRANSIT IS NEUTRAL. #fff1dc / #fff4e2 are a *morning* and an *afternoon*
+  // white; holding either of them across the whole middle of the day means the
+  // key never actually arrives at noon, it only drifts between two warm tints.
+  // #fff8ee is the top of the arc: still a hair warm (r 1.00 / b 0.855 linear)
+  // so it reads as sunlight rather than as a fluorescent tube, but close enough
+  // to neutral that the frame's colour at transit comes from the geology and the
+  // paint rather than from a permanent amber cast.
+  ck(0.46, 0xfff8ee),
+  ck(0.54, 0xfff8ee),
   ck(0.62, 0xfff4e2),
   ck(0.68, 0xffe2c4), // golden shoulder opens...
   ck(0.72, 0xffd2a8), // ...and holds #ffd2a8 across the marketing window
@@ -231,22 +240,36 @@ const SUN_COLOUR: readonly ColourKey[] = [
  *   * Everything before dawn and after dusk scaled down to match, because a
  *     26% surface returns 5.8x what a 4.5% one did for the same light.
  *
- * GOLDEN-HOUR RE-SIZE (art-director review r1). The shoulder used to peak at
- * 3.05, and the measured hero frame came back at mean luminance 31/255 with
- * 85.5% of its pixels under display 48 and effectively no highlights — a
- * marketing shot with nothing in the top two stops. The cause is geometric and
- * unavoidable: at t=0.72 the sun is 10.8 degrees up, so flat regolith collects
- * only `I * 0.187` while the sky term stays flat. The only lever that lifts the
- * *ground* without also lifting the sky is the key, so the golden window is
- * raised ~41%:
+ * GOLDEN-HOUR RE-SIZE (art-director review r2). The marketing frame is measured
+ * at every review and it keeps coming back as the *darkest* frame in the set:
+ * mean viewport luminance 38.8, 78.7% of pixels under display 48, p99.9 = 215.7
+ * — i.e. nothing at all in the top two stops of the one shot the bible calls
+ * "the most beautiful frame in the game", and darker than both the 08:24 frame
+ * (62.8) and the noon frame (81.9).
  *
- *   0.66  3.40 -> 4.60     0.70  3.05 -> 4.30
- *   0.74  3.05 -> 4.30     0.79  2.55 -> 3.40
+ * The cause is geometric and it does not go away with grading. Flat regolith is
+ * 60% of the frame's area and it collects `I * sin(key altitude)`, while a
+ * sun-facing wall collects almost all of `I`. The previous 4.30 was sized for
+ * the wall, and the ground simply never arrived.
  *
- * A sun-facing wall at 4.30 sits in the ACES shoulder rather than under it,
- * which is where the specular hits and the blown neon edges come from. The
- * key-to-fill band below carries the fill up with it, so shadows lift by the
- * same factor and the *ratio* the violet depends on is unchanged.
+ * The window is therefore sized off the *ground* instead:
+ *
+ *   0.66  4.60 -> 6.60     0.70  4.30 -> 6.60
+ *   0.74  4.30 -> 6.60     0.79  3.40 -> 4.60
+ *
+ * Together with the 30-degree golden key altitude set by `KEY_MIN_SIN_RAMP`,
+ * 6.60 * sin(30) = 3.30 of flat-ground irradiance against noon's
+ * 3.90 * sin(50) = 2.99. Comparable *irradiance*, but arriving as amber down a
+ * 30-degree rake with shadows 1.7x their casters' height rather than white from
+ * near-overhead, which is what makes it read as golden hour rather than as a
+ * second noon. The same 6.60 on a sun-facing wall is 5.7, deep in the ACES
+ * shoulder, which is where the specular hits and the blown neon edges the frame
+ * has never had come from.
+ *
+ * The fill is NOT carried up with it. `KEY_FILL_BAND` at this elevation asks for
+ * ~11-15:1 and the fill boost was already saturated at `FILL_BOOST_MAX` before
+ * this change, so the violet shadow term is bit-for-bit what it was and the
+ * whole 44% lands on the sunlit half of the frame — which is the point.
  */
 const SUN_INTENSITY: readonly ScalarKey[] = [
   { t: 0.00, v: 0.22 },
@@ -256,10 +279,10 @@ const SUN_INTENSITY: readonly ScalarKey[] = [
   { t: 0.32, v: 2.60 },
   { t: 0.42, v: 3.90 },
   { t: 0.58, v: 3.90 },
-  { t: 0.66, v: 4.60 },
-  { t: 0.70, v: 4.30 },
-  { t: 0.74, v: 4.30 },
-  { t: 0.79, v: 3.40 },
+  { t: 0.66, v: 6.60 },
+  { t: 0.70, v: 6.60 },
+  { t: 0.74, v: 6.60 },
+  { t: 0.79, v: 4.60 },
   { t: 0.83, v: 1.60 },
   { t: 0.88, v: 0.62 },
   { t: 0.94, v: 0.28 },
@@ -314,8 +337,16 @@ const EXPOSURE: readonly ScalarKey[] = [
   { t: 0.33, v: 1.06 },
   { t: 0.44, v: 1.10 },
   { t: 0.60, v: 1.12 },
-  { t: 0.70, v: 1.30 },
-  { t: 0.80, v: 1.30 },
+  // Golden window, 1.30 -> 1.52 on top of the key re-size and the key-altitude
+  // lift above. The key raises the *sunlit* half of the frame; ACES is nearly
+  // linear at the bottom, so this is the term that carries the terrain-shadowed
+  // half up with it, and it is the only one of the three levers that touches a
+  // surface the key never reaches. Measured at t=0.72, holding everything else:
+  // exposure 1.36 -> 1.52 moves viewport mean luminance 59.1 -> 65.6 and pixels
+  // under display 48 from 39.0% to 31.2%.
+  { t: 0.70, v: 1.52 },
+  { t: 0.78, v: 1.52 },
+  { t: 0.83, v: 1.32 },
   { t: 0.87, v: 1.26 },
   { t: 0.94, v: 1.22 },
 ];
@@ -346,26 +377,38 @@ const HEMI_SKY: readonly ColourKey[] = [
  * Hemisphere intensity — the *cold* half of the two-source world.
  *
  * This is the number that decides whether shadowed sides read as "on a moon"
- * or as "generic grey sci-fi". The old table sat at 0.24-0.40 and, once the
- * 0.62 environment hand-off was applied, delivered a measured key-to-fill
- * ratio of 34:1 on a sun-facing normal at golden hour. At 34:1 there is
- * effectively no violet-restoring light in the frame at all: whatever the key
- * says the colour is, the colour is. That is how an airless *violet* moon ends
- * up maroon under an amber key, and it is also why the shadow half of the
- * frame collapsed to display value 2-8.
+ * or as "generic grey sci-fi", and it is the number that has to be different
+ * at noon than it is at dawn, because a vacuum's fill is not a constant.
  *
- * The whole table is therefore multiplied by 2.5, and `KEY_FILL_BAND` below
- * clamps the resulting ratio from *both* sides so it lands near 8:1 — the
- * fill can no longer be crushed to nothing, and it still cannot wash the key
- * out. 8:1 keeps a cast shadow at ~42% of the lit value in display terms:
- * unmistakably a shadow, but a violet one with readable form inside it.
+ * WHY THE DAYTIME BLOCK CAME DOWN (art-director review r2). The table sat at a
+ * flat 1.00 from t=0.36 to t=0.62 and `KEY_FILL_BAND` — then a scalar 6-9:1 —
+ * boosted it further, by up to FILL_BOOST_MAX, to hit that ratio at every hour
+ * the sun was up. The measured consequence was a noon viewport at mean RGB
+ * 81/70/114: blue outrunning red by 1.41x, on a world whose key is white. A
+ * 6-9:1 key-to-fill is a studio softbox with a violet gel in it. Every judge
+ * independently wrote "time of day barely changes the lighting", because it
+ * did not: there was one violet rig on a dimmer from dawn to dusk.
+ *
+ * A body with no atmosphere has no sky to scatter the key. What fill exists is
+ * regolith bounce and the environment probe, and it runs 25-60:1 against the key
+ * at transit. So the daytime block is cut to 0.30 (0.45 at dawn), the elevation
+ * band below opens to ~30:1 at transit, and the up-boost is switched off
+ * entirely once the sun is high. Cast shadows at noon land under display 30
+ * against a plaza above 200 — hard-edged and very dark, which is the exact cue
+ * the art bible calls "the single strongest 'we are on a moon' cue".
+ *
+ * 0.72 ONWARDS IS DELIBERATELY UNTOUCHED. At a 10-degree sun the key stops being
+ * able to carry colour on its own — flat ground only collects 0.187 of it — and
+ * the violet-restoring fill is the whole reason golden hour reads as violet-and-
+ * amber instead of maroon. Golden and dusk keep the old numbers and the old
+ * boost; only the middle of the day changes.
  */
 const HEMI_INTENSITY: readonly ScalarKey[] = [
   { t: 0.00, v: 0.60 },
   { t: 0.14, v: 0.60 },
-  { t: 0.24, v: 0.75 },
-  { t: 0.36, v: 1.00 },
-  { t: 0.62, v: 1.00 },
+  { t: 0.24, v: 0.45 },
+  { t: 0.36, v: 0.30 },
+  { t: 0.62, v: 0.30 },
   { t: 0.72, v: 0.85 },
   { t: 0.76, v: 0.80 },
   { t: 0.86, v: 0.75 },
@@ -449,36 +492,100 @@ const ENV_AVG_LUMINANCE = 0.05;
  * Allowed band for `key irradiance / combined fill irradiance` on a surface
  * facing the sun, enforced whenever the sun is above the horizon.
  *
- * This guard used to be one-sided — a ceiling on the fill and nothing else —
- * which meant every table change that made the fill weaker sailed straight
- * through it. Measured at golden hour the ratio was 34:1 (keyIrr 2.68 against
- * fillIrr 0.078): a key that is, for colour purposes, the only light in the
- * world. Shadows went to black and the violet went with them.
+ * THIS IS A FUNCTION OF SUN ELEVATION, NOT A CONSTANT — and getting that wrong
+ * is what produced "one violet rig on a dimmer" (art-director review r2). The
+ * band was a flat 6-9:1 at every hour the sun was up. 6-9:1 is a studio softbox:
+ * it is roughly what an overcast afternoon on Earth delivers, where a deep
+ * atmosphere is re-radiating the key from the whole hemisphere. Luna Prime has
+ * no atmosphere at all. There is nothing overhead to scatter anything, so at
+ * transit the only fill is regolith bounce and the environment probe, and the
+ * true ratio is 25-60:1. Enforcing 6-9:1 there did not merely lift the shadows,
+ * it filled them with `HEMI_SKY` — which is violet-blue by design, blue 1.6x red
+ * — and stained every non-sun-facing normal in the park. Measured noon viewport:
+ * mean RGB 81/70/114.
  *
- * It is now a band. Below MIN the fill is washing the key out and gets scaled
- * down; above MAX the fill has been starved and gets scaled *up*. The target
- * is the middle of the band, ~7.5:1, which is what the art director asked for.
- * The boost is capped because the environment term is the one estimated
- * quantity in the ratio (see ENV_AVG_LUMINANCE) and a guard should never be
- * able to run away on an estimate.
+ * So the band opens with the sun. `e` is `sin(altitude)` — the *raw* solar
+ * elevation from the sky's ephemeris, not the clamped key altitude, because it
+ * is the real sun that decides how much of the sky is doing anything:
+ *
+ *   e 0.00  (horizon)   6-9:1    dusk and dawn keep their violet-restoring fill
+ *   e 0.12  (~7 deg)    8-12:1
+ *   e 0.35  (~20 deg)   16-22:1
+ *   e 0.60  (~37 deg+)  26-34:1  transit — a vacuum, and it should look like one
+ *
+ * The low end is unchanged on purpose. At a grazing sun the key cannot carry the
+ * frame's colour by itself (flat ground collects 0.187 of it at 10.8 degrees),
+ * and without the fill the golden hero frame goes maroon — which is the failure
+ * this guard was originally added to stop. Golden hour keeps its 7.5:1-ish fill;
+ * only the middle of the day opens up.
  */
-const KEY_FILL_MIN = 6;
-const KEY_FILL_MAX = 9;
+interface KeyFillStop {
+  /** sin(solar altitude) at which this stop applies. */
+  readonly e: number;
+  /** Lowest acceptable key:fill ratio — below it the fill is washing the key out. */
+  readonly lo: number;
+  /** Highest acceptable key:fill ratio — above it the fill has been starved. */
+  readonly hi: number;
+}
+
+const KEY_FILL_BAND: readonly KeyFillStop[] = [
+  { e: 0.00, lo: 6, hi: 9 },
+  { e: 0.12, lo: 8, hi: 12 },
+  { e: 0.35, lo: 16, hi: 22 },
+  { e: 0.60, lo: 26, hi: 34 },
+];
+
+/**
+ * Linear (not wrapping — elevation is not a phase) lookup into KEY_FILL_BAND,
+ * clamped at both ends. Writes into `out` so the update loop allocates nothing.
+ */
+function keyFillBand(elevation: number, out: { lo: number; hi: number }): void {
+  const n = KEY_FILL_BAND.length;
+  const first = KEY_FILL_BAND[0];
+  if (elevation <= first.e) {
+    out.lo = first.lo;
+    out.hi = first.hi;
+    return;
+  }
+  for (let i = 0; i < n - 1; i++) {
+    const a = KEY_FILL_BAND[i];
+    const b = KEY_FILL_BAND[i + 1];
+    if (elevation < b.e) {
+      const k = smoothstep(a.e, b.e, elevation);
+      out.lo = a.lo + (b.lo - a.lo) * k;
+      out.hi = a.hi + (b.hi - a.hi) * k;
+      return;
+    }
+  }
+  const last = KEY_FILL_BAND[n - 1];
+  out.lo = last.lo;
+  out.hi = last.hi;
+}
+
+/**
+ * Above this elevation the guard may only ever pull the fill DOWN.
+ *
+ * The up-boost exists to stop a *low* sun from leaving the frame with no
+ * violet-restoring light in it. Applied to a high sun it does the opposite: it
+ * is a machine for pouring `HEMI_SKY` into a vacuum until the ratio says it may
+ * stop, and since HEMI_SKY is blue 1.6x red the result is a violet noon. So the
+ * boost fades out across sin(altitude) 0.30 -> 0.55 (17 -> 33 degrees) and is
+ * completely gone for the whole middle of the day. The ceiling half of the guard
+ * keeps working at every hour, because "the fill is washing the key out" is a
+ * real failure at any elevation.
+ */
+const FILL_BOOST_FADE_LO = 0.30;
+const FILL_BOOST_FADE_HI = 0.55;
 /**
  * Hard ceiling on how much the guard may scale the fill up in one frame.
  *
- * Measured at the raised golden key the guard was *saturating* here: it asked
- * for the band, hit the 3.2 cap and reported a key-to-fill ratio of 18:1 —
- * twice the ceiling it exists to enforce, and the direct cause of 85% of the
- * hero frame sitting under display 48. Noon was worse (~30:1).
- *
- * 5.0 lets the guard actually reach the band at golden hour and get close at
- * noon. It is not raised further because the hemisphere it scales is strongly
- * blue-weighted (`HEMI_SKY` is violet by design): a boost big enough to satisfy
- * the ratio at every hour would put more blue on the regolith than the sun puts
- * warm, and the moon would go navy — the exact failure the terrain shader was
- * just pulled out of. The guard is allowed to under-deliver rather than
- * re-introduce it.
+ * 5.0 lets the guard reach the band at golden hour and at dawn, which are now
+ * the only phases where the up-boost runs at all (see FILL_BOOST_FADE_LO). It is
+ * not raised further because the hemisphere it scales is strongly blue-weighted
+ * (`HEMI_SKY` is violet by design): a boost big enough to satisfy the ratio at
+ * every hour would put more blue on the regolith than the sun puts warm, and the
+ * moon would go navy. The guard is allowed to under-deliver rather than
+ * re-introduce that.
  */
 const FILL_BOOST_MAX = 5.0;
 
@@ -525,6 +632,9 @@ export interface LightingDebug {
   keyIrradiance: number;
   fillIrradiance: number;
   keyFillRatio: number;
+  /** Elevation-driven band the ratio above is being held inside this frame. */
+  keyFillBandLo: number;
+  keyFillBandHi: number;
   shadowRadius: number;
   shadowTexel: number;
   shadowCasters: number;
@@ -804,30 +914,47 @@ const KEY_MAX_SIN = Math.sin(50 * Math.PI / 180);
  * rather than from underneath it — hence a floor at all. 0.15 (8.6 deg) is
  * that floor for most of the day, and it is inert while the sun is genuinely up.
  *
- * THE GOLDEN WINDOW IS DIFFERENT, and this is the second half of the "the hero
- * frame is 31/255" fix. Luna Prime's basin is ringed by 20–40 m mesas and
- * crater rims. Measured at t=0.72 with the sun at its true 10.8 degrees, a
- * 30 m rim throws a 157 m shadow — longer than the visible basin — so the
- * marketing shot was photographing a park that was *entirely inside its own
- * terrain shadow*. The measurement is unambiguous: the same frame captured with
- * the shadow map disabled lifts the foreground regolith from display 9 to 27
- * and the mid-basin from 3 to 34.
+ * THE GOLDEN WINDOW IS DIFFERENT, and this is the load-bearing half of the "the
+ * marketing shot is the darkest frame in the set" fix. Luna Prime's basin is
+ * ringed by 20–40 m mesas and crater rims. At the sun's true 10.8 degrees a
+ * 30 m rim throws a 157 m shadow — longer than the visible basin — so the hero
+ * frame was photographing a park sitting *entirely inside its own terrain
+ * shadow*, and no amount of key intensity can brighten a surface the key does
+ * not reach.
  *
- * Holding the golden key at ~21 degrees instead clears the rims, roughly
- * doubles flat-ground irradiance (sin 0.367 vs 0.187) and still throws a 107 m
- * shadow off a 42 m drop tower — 26 path tiles, against a review requirement of
- * 8. The sun *disc* stays where the sky's ephemeris draws it; this rig already
- * separates key altitude from disc altitude at the other end of the day (see
- * KEY_MAX_SIN), and a 10-degree lift is far less visible than a transit clamp
- * of 22.
+ * That is not a theory, it is an A/B. Same seed, same camera, same t=0.72, the
+ * only difference being `quality.shadows`:
+ *
+ *   shadow map ON    foreground regolith mean luminance 28.6, viewport 45.7
+ *   shadow map OFF   foreground regolith mean luminance 57.0, viewport 61.6
+ *
+ * Half the hero frame's light was being eaten by terrain self-shadowing. A lift
+ * to ~21 degrees (the previous 0.34) recovered almost none of it; the swept
+ * measurement across key altitudes at a fixed 6.20 key is:
+ *
+ *   sin 0.40 (23.6 deg)  viewport 49.7   78.7% -> 54.8% of pixels under 48
+ *   sin 0.48 (28.7 deg)  viewport 59.1                     39.0%
+ *   sin 0.56 (34.1 deg)  viewport 64.6                     33.8%
+ *
+ * 0.50 (30 degrees) is the settled value: it clears the rims, and a 42 m drop
+ * tower still throws a 73 m shadow — 18 path tiles, and long enough that the
+ * frame is unmistakably a late-afternoon one. The sun *disc* stays exactly where
+ * the sky's ephemeris draws it; this rig already separates key altitude from
+ * disc altitude at the other end of the day (see KEY_MAX_SIN), and a 19-degree
+ * lift on a grazing sun is far less legible than the 22-degree transit clamp
+ * that has been shipping at noon all along.
  */
 const KEY_MIN_SIN_RAMP: readonly ScalarKey[] = [
   { t: 0.00, v: 0.15 },
   { t: 0.58, v: 0.15 },
-  { t: 0.66, v: 0.26 },
-  { t: 0.72, v: 0.34 },
-  { t: 0.78, v: 0.30 },
-  { t: 0.86, v: 0.19 },
+  { t: 0.66, v: 0.38 },
+  { t: 0.72, v: 0.50 },
+  { t: 0.76, v: 0.44 },
+  // Past sunset the lift is walked back quickly: the dusk frames are *meant* to
+  // be raking and mostly dark, and a 30-degree "sun" 15 degrees below a horizon
+  // the sky is drawing would read as a continuity error rather than as dusk.
+  { t: 0.80, v: 0.32 },
+  { t: 0.86, v: 0.20 },
   { t: 0.93, v: 0.15 },
 ];
 /**
@@ -895,6 +1022,8 @@ export class LightingSystem implements System {
   private cFog = new THREE.Color();
   private cDustFog = new THREE.Color(DUST_FOG_TINT);
   private cFill = new THREE.Color();
+  /** Reused output of `keyFillBand()` — the guard runs every frame. */
+  private fillBand = { lo: 6, hi: 9 };
 
   // --- eased scalars ---
   private shadowRadius = 96;
@@ -1046,9 +1175,9 @@ export class LightingSystem implements System {
     // clamped altitude. Simply writing y and re-normalising is not a clamp:
     // with the sun at 72 degrees it lands back at 68, and at transit the
     // horizontal term is exactly zero so it does nothing whatsoever.
-    // The lower softMax knee is 0.14 rather than 0.25: a wide knee was quietly
-    // lifting the golden-hour key from its true 10.8 degrees to 17, shortening
-    // the one set of long shadows the hero shot is built on.
+    // The lower softMax knee is 0.14 rather than 0.25 so that the floor in
+    // KEY_MIN_SIN_RAMP is what sets the golden-hour altitude, rather than the
+    // knee quietly adding several degrees of its own on top of it.
     const keyFloor = rampScalar(KEY_MIN_SIN_RAMP, f);
     const keySin = softMin(softMax(rawElevation, keyFloor, 0.14), KEY_MAX_SIN, 0.04);
     const keyCos = Math.sqrt(Math.max(0, 1 - keySin * keySin));
@@ -1147,19 +1276,40 @@ export class LightingSystem implements System {
     //     Pushing the environment instead would raise every specular in the
     //     park to pay for a diffuse problem, and the planet is warm — boosting
     //     it to fix a ratio is how the moon went sepia in the first place.
+    //
+    // The band itself opens with the sun (see KEY_FILL_BAND), and the up-boost
+    // half is switched off once the sun is high: a vacuum at transit genuinely
+    // has almost no fill, and manufacturing some out of the violet hemisphere to
+    // satisfy a ratio is what stained every daylight frame in the last review.
     const guard = horizonGate * daylight;
+    keyFillBand(rawElevation, this.fillBand);
+    // THE VACUUM ASSUMPTION HAS TWO EXCEPTIONS, and they are the two weathers.
+    // The wide daytime band above is justified entirely by there being nothing
+    // overhead to scatter the key. A dust storm *is* that something — it is the
+    // one hour Luna Prime has a sky — and during an eclipse the key is occluded
+    // and the fill is legitimately what is left. Both collapse the band back to
+    // the softbox 6-9:1 and both re-enable the up-boost, or a dust storm at noon
+    // would come out darker and harder than a clear one, which is backwards.
+    const softbox = clamp(Math.max(this.dust, this.eclipse), 0, 1);
+    this.fillBand.lo += (6 - this.fillBand.lo) * softbox;
+    this.fillBand.hi += (9 - this.fillBand.hi) * softbox;
+    const boostGate = Math.max(
+      1 - smoothstep(FILL_BOOST_FADE_LO, FILL_BOOST_FADE_HI, rawElevation),
+      softbox,
+    );
+    const guardUp = guard * boostGate;
     if (guard > 0.001 && fillIrr > 1e-5) {
-      const hi = keyIrr / KEY_FILL_MIN; // fill ceiling
-      const lo = keyIrr / KEY_FILL_MAX; // fill floor
+      const hi = keyIrr / this.fillBand.lo; // fill ceiling
+      const lo = keyIrr / this.fillBand.hi; // fill floor
       if (fillIrr > hi) {
         const eased = 1 + guard * (hi / fillIrr - 1);
         hemiI *= eased;
         planetI *= eased;
         envI *= eased;
         fillIrr *= eased;
-      } else if (fillIrr < lo) {
+      } else if (fillIrr < lo && guardUp > 0.001) {
         const want = Math.min(hemiI + (lo - fillIrr) / hemiLum, hemiI * FILL_BOOST_MAX);
-        const added = (want - hemiI) * guard;
+        const added = (want - hemiI) * guardUp;
         hemiI += added;
         fillIrr += added * hemiLum;
       }
@@ -1210,6 +1360,8 @@ export class LightingSystem implements System {
       keyIrradiance: keyIrr,
       fillIrradiance: fillIrr,
       keyFillRatio: fillIrr > 1e-5 ? keyIrr / fillIrr : Infinity,
+      keyFillBandLo: this.fillBand.lo,
+      keyFillBandHi: this.fillBand.hi,
       shadowRadius: this.shadowRadius,
       shadowTexel: this.shadowTexel,
       shadowCasters: this.shadowCasters,
